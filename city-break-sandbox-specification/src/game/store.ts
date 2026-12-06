@@ -1,0 +1,97 @@
+// @ts-nocheck
+import { DEFAULT_SETTINGS, TOOLS } from './config';
+
+// ---- tiny observable store (React reads it with useSyncExternalStore) ----
+export function createStore<T extends object>(init: T) {
+  let state = init;
+  const subs = new Set<() => void>();
+  return {
+    get: () => state,
+    set(p: Partial<T>) {
+      state = { ...state, ...p };
+      subs.forEach((f) => f());
+    },
+    subscribe(f: () => void) {
+      subs.add(f);
+      return () => subs.delete(f);
+    },
+  };
+}
+
+const KEY = 'citybreak.save.v1';
+
+export interface Persist {
+  settings: typeof DEFAULT_SETTINGS;
+  stats: Record<string, number>;
+  achievements: Record<string, number>;
+  power: Record<string, number>;
+}
+
+function fresh(): Persist {
+  return {
+    settings: { ...DEFAULT_SETTINGS },
+    stats: { playTime: 0, buildings: 0, vehicles: 0, hijacked: 0, weapons: 0, peds: 0, damage: 0, billboards: 0, busstops: 0, resets: 0 },
+    achievements: {},
+    power: Object.fromEntries(TOOLS.map((t) => [t.id, 1])),
+  };
+}
+
+export function load(): Persist {
+  const f = fresh();
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (!raw) return f;
+    const j = JSON.parse(raw);
+    return {
+      settings: { ...f.settings, ...(j.settings || {}) },
+      stats: { ...f.stats, ...(j.stats || {}) },
+      achievements: { ...(j.achievements || {}) },
+      power: { ...f.power, ...(j.power || {}) },
+    };
+  } catch {
+    return f;
+  }
+}
+
+export const persist: Persist = load();
+let saveTimer = 0;
+export function savePersist(now = false) {
+  const go = () => {
+    try { localStorage.setItem(KEY, JSON.stringify(persist)); } catch { /* ignore */ }
+  };
+  if (now) return go();
+  clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(go, 600);
+}
+export function wipe() {
+  Object.assign(persist, fresh());
+  savePersist(true);
+}
+
+// ---- UI state ----
+export interface Post { id: number; text: string; reg: string; big: boolean; t: number }
+export interface Toast { id: number; name: string; line: string }
+
+export const ui = createStore({
+  screen: 'title' as string, // title | none | pause | settings | achievements | stats | reset
+  tool: null as string | null,
+  power: 1,
+  damage: 0,
+  sessionDamage: 0,
+  stats: { ...persist.stats },
+  posts: [] as Post[],
+  toasts: [] as Toast[],
+  settings: { ...persist.settings },
+  achievements: { ...persist.achievements },
+  timeScale: 1,
+  slowmo: false,
+  c4: 0,
+  vehicle: null as null | { kind: string; hp: number; stage: number; ammo: string; hint: string; thermal: boolean },
+  perf: { fps: 60, ms: 16, bodies: 0, active: 0, calls: 0, tris: 0, tier: 'high', physMs: 0, mem: 0, particles: 0 },
+  showDebug: false,
+  hover: '',
+  ready: false,
+  loadMsg: 'Loading physics…',
+  flash: 0,
+  cursor: { x: 0, y: 0, show: false },
+});

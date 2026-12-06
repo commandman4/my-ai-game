@@ -1,0 +1,298 @@
+// @ts-nocheck
+// Vehicles: traffic (kinematic until hit), wrecks, the five player vehicles' bodies, damage stages.
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { G, phys, rnd, rr, bus, clamp, genRng } from './core';
+import { fx } from './fx';
+import { audio } from './audio';
+import { boom } from './destruct';
+import { addStat, unlock } from './stats';
+import { city } from './city';
+import { DISTRICTS } from './config';
+
+const pal = [0xc43b30, 0x2f6aa6, 0xe0b32a, 0xdadada, 0x3b3f46, 0x4f8f5a, 0xe07a2b, 0x8b5aa0];
+const geoCache: Record<string, THREE.BufferGeometry> = {};
+const box = (w, h, l, y, z, col) => {
+  const g = new THREE.BoxGeometry(w, h, l); g.translate(0, y, z);
+  const c = new THREE.Color(col), n = g.attributes.position.count, a = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { a[i * 3] = c.r; a[i * 3 + 1] = c.g; a[i * 3 + 2] = c.b; }
+  g.setAttribute('color', new THREE.BufferAttribute(a, 3)); return g;
+};
+export function vehGeo(kind: string, col: number) {
+  const key = kind + col;
+  if (geoCache[key]) return geoCache[key];
+  let g: THREE.BufferGeometry;
+  if (kind === 'car') g = mergeGeometries([box(2, 0.7, 4.4, -0.35, 0, col), box(1.7, 0.65, 2.3, 0.3, -0.2, 0x1d2a38), box(2.1, 0.5, 3.4, -0.65, 0, 0x15181c)]);
+  else if (kind === 'bus') g = mergeGeometries([box(2.6, 2.6, 11, 0.2, 0, col), box(2.64, 0.8, 9.6, 0.55, 0, 0x1d2a38), box(2.7, 0.5, 9, -1, 0, 0x15181c)]);
+  else g = mergeGeometries([box(2.5, 1.3, 7.4, -0.5, -0.6, col), box(2.4, 2.6, 6, 0.35, -0.8, 0xdadad4), box(2.4, 1.2, 1.6, 0.0, 3, 0x1d2a38), box(2.6, 0.5, 6, -1.4, 0, 0x15181c)]);
+  geoCache[key] = g; return g;
+}
+const baseMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.2 });
+const wreckMat = new THREE.MeshStandardMaterial({ color: 0x1b1a19, roughness: 0.9 });
+const deadMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, color: 0x555555 });
+
+const DEF: any = {
+  car:    { hx: 1.05, hy: 0.9, hz: 2.2, hp: 100, dens: 0.6, value: 28000, air: false },
+  bus:    { hx: 1.3, hy: 1.5, hz: 5.5, hp: 220, dens: 0.5, value: 190000, air: false },
+  truck:  { hx: 1.3, hy: 1.4, hz: 3.8, hp: 170, dens: 0.6, value: 95000, air: false },
+  tank:   { hx: 1.5, hy: 0.8, hz: 2.8, hp: 700, dens: 2.5, value: 4500000, air: false },
+  heli:   { hx: 1.2, hy: 1.2, hz: 3.2, hp: 130, dens: 0.4, value: 12000000, air: true },
+  plane:  { hx: 4, hy: 0.9, hz: 4.5, hp: 140, dens: 0.4, value: 35000000, air: true },
+  saucer: { hx: 3.5, hy: 1.1, hz: 3.5, hp: 150, dens: 0.4, value: 60000000, air: true },
+  gunship: { hx: 5, hy: 1.5, hz: 6, hp: 400, dens: 0.4, value: 90000000, air: true },
+};
+
+export const vehicles: any = {
+  list: [] as any[], player: null as any, scene: null as THREE.Scene, nid: 1, aliveBy: {} as Record<string, number>, totalBy: {} as Record<string, number>,
+  init(scene) { vehicles.scene = scene; },
+  def: DEF,
+
+  makeMesh(kind, col) {
+    const g = new THREE.Group();
+    if (kind === 'car' || kind === 'bus' || kind === 'truck') {
+      const m = new THREE.Mesh(vehGeo(kind, col), baseMat); m.castShadow = true; g.add(m); g.userData.body = m;
+    } else {
+      const M = (c, r = 0.6, m = 0.3) => new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: m });
+      const add = (geo, mat, x, y, z, parent = g) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; parent.add(m); return m; };
+      const B = new THREE.BoxGeometry(1, 1, 1);
+      const sc = (m, x, y, z) => { m.scale.set(x, y, z); return m; };
+      if (kind === 'tank') {
+        const olive = M(0x55633f, 0.8, 0.1), dk = M(0x2a2e26, 0.9, 0);
+        sc(add(B, olive, 0, 0.15, 0), 2.4, 0.9, 5.2); sc(add(B, dk, -1.35, -0.2, 0), 0.6, 0.8, 5.6); sc(add(B, dk, 1.35, -0.2, 0), 0.6, 0.8, 5.6);
+        const tur = new THREE.Group(); tur.position.y = 0.95; g.add(tur); g.userData.turret = tur;
+        sc(add(B, olive, 0, 0.1, -0.2, tur), 1.9, 0.8, 2.4);
+        const barrel = add(new THREE.CylinderGeometry(0.14, 0.17, 4.2, 10), dk, 0, 0.2, 2.6, tur); barrel.rotation.x = Math.PI / 2;
+        g.userData.sight = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, 1)]), new THREE.LineBasicMaterial({ color: 0xff2020, transparent: true, opacity: 0.8 }));
+        g.userData.sight.frustumCulled = false; g.userData.sight.visible = false; vehicles.scene.add(g.userData.sight);
+      } else if (kind === 'heli') {
+        const body = M(0x3e4a3a, 0.6, 0.3);
+        sc(add(B, body, 0, 0, 0), 2, 2, 4.6); sc(add(B, body, 0, 0.3, -4), 0.5, 0.5, 4.2); sc(add(B, M(0x22303a, 0.2, 0.6), 0, 0.3, 1.6), 1.7, 1.1, 1.4);
+        sc(add(B, M(0x222222), 0, 1.35, 0), 0.4, 0.5, 0.4);
+        const rot = new THREE.Group(); rot.position.y = 1.7; g.add(rot); g.userData.rotor = rot;
+        sc(add(B, M(0x191919), 0, 0, 0, rot), 9, 0.08, 0.35); sc(add(B, M(0x191919), 0, 0, 0, rot), 0.35, 0.08, 9);
+        sc(add(B, body, 1.1, -1.1, 0.4), 0.2, 0.2, 3); sc(add(B, body, -1.1, -1.1, 0.4), 0.2, 0.2, 3);
+      } else if (kind === 'plane') {
+        const f = M(0xcfd5da, 0.4, 0.5), r = M(0xb83a2e, 0.5, 0.3);
+        sc(add(B, f, 0, 0, 0), 1.3, 1.3, 9); sc(add(B, f, 0, -0.1, 0.5), 11, 0.18, 2.6); sc(add(B, r, 0, 0.9, -4), 0.2, 2, 1.8); sc(add(B, f, 0, 0.2, -4), 4, 0.15, 1.4);
+        sc(add(B, M(0x22303a, 0.2, 0.6), 0, 0.7, 1.8), 0.9, 0.5, 1.8);
+      } else if (kind === 'saucer') {
+        const s = add(new THREE.SphereGeometry(1, 24, 12), M(0x9aa8b6, 0.25, 0.8), 0, 0, 0); s.scale.set(3.6, 0.9, 3.6);
+        const d = add(new THREE.SphereGeometry(1, 20, 12), new THREE.MeshStandardMaterial({ color: 0x7ee0ff, emissive: 0x2a9fc0, emissiveIntensity: 1, transparent: true, opacity: 0.8 }), 0, 0.6, 0); d.scale.set(1.5, 1.2, 1.5);
+        for (let i = 0; i < 8; i++) { const a = (i / 8) * 6.283; add(new THREE.SphereGeometry(0.2, 6, 6), new THREE.MeshBasicMaterial({ color: 0xffd060 }), Math.cos(a) * 3.2, -0.1, Math.sin(a) * 3.2); }
+      } else if (kind === 'gunship') {
+        const f = M(0x4a5058, 0.5, 0.5);
+        sc(add(B, f, 0, 0, 0), 2.6, 2.2, 13); sc(add(B, f, 0, -0.2, 0), 17, 0.25, 3.2); sc(add(B, M(0xa83a2e), 0, 1.6, -5.5), 0.3, 2.4, 2.4); sc(add(B, f, 0, 0.3, -5.6), 6, 0.2, 1.8);
+        sc(add(B, M(0x111111), -1.8, -1, 1), 0.6, 0.6, 3);
+      }
+    }
+    vehicles.scene.add(g);
+    return g;
+  },
+
+  spawn(kind: string, x: number, z: number, opt: any = {}) {
+    const d = DEF[kind];
+    const col = opt.color ?? pal[Math.floor(rnd() * pal.length)];
+    const y = opt.y ?? (kind === 'heli' ? 28 : kind === 'plane' ? 80 : kind === 'saucer' ? 45 : kind === 'gunship' ? 140 : d.hy + 0.05);
+    const v: any = {
+      id: vehicles.nid++, kind, def: d, air: d.air, group: vehicles.makeMesh(kind, col), hp: d.hp, maxHp: d.hp, stage: 0, state: 'active', dyingT: 0,
+      disabled: false, occupied: false, ai: opt.ai || null, pos: new THREE.Vector3(x, y, z), yaw: opt.yaw ?? rnd() * 6.28, speed: 0, vy: 0,
+      road: opt.road ?? null, dir: 1, lane: 0, district: opt.district || (city.districtAt(x, z).id), body: null, collider: null, bodyType: 'none',
+      traffic: !!opt.traffic, sliceHit: false, lastSrc: '', age: 0, tilt: 0, pitch: 0, roll: 0, ang: rnd() * 6.28, value: d.value, burnT: 0,
+    };
+    v.group.userData.v = v;
+    vehicles.makeBody(v, v.air || opt.traffic ? 'kin' : 'dyn');
+    vehicles.list.push(v);
+    if (opt.traffic) { vehicles.aliveBy[v.district] = (vehicles.aliveBy[v.district] || 0) + 1; vehicles.totalBy[v.district] = vehicles.aliveBy[v.district]; }
+    vehicles.apply(v);
+    return v;
+  },
+
+  makeBody(v, type) {
+    const R = phys.R, w = phys.world, d = v.def;
+    if (v.body) { phys.colliderToVehicle.delete(v.collider.handle); w.removeRigidBody(v.body); }
+    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(v.pitch || 0, v.yaw, v.roll || 0, 'YXZ'));
+    let desc = type === 'kin' ? R.RigidBodyDesc.kinematicPositionBased() : R.RigidBodyDesc.dynamic();
+    desc.setTranslation(v.pos.x, v.pos.y, v.pos.z).setRotation({ x: q.x, y: q.y, z: q.z, w: q.w });
+    if (type === 'dyn') { desc.setLinearDamping(0.15).setAngularDamping(1.4); if (v.kind === 'tank') desc.enabledRotations(false, true, false); }
+    const body = w.createRigidBody(desc);
+    const cd = R.ColliderDesc.cuboid(d.hx, d.hy, d.hz).setDensity(d.dens).setFriction(0.6).setRestitution(0.1);
+    v.collider = w.createCollider(cd, body); v.body = body; v.bodyType = type;
+    phys.colliderToVehicle.set(v.collider.handle, v);
+  },
+  toDynamic(v) {
+    if (v.bodyType === 'dyn') return;
+    vehicles.makeBody(v, 'dyn');
+  },
+  apply(v) {
+    v.group.position.copy(v.pos);
+    v.group.rotation.set(v.pitch || 0, v.yaw, v.roll || 0, 'YXZ');
+    if (v.bodyType === 'kin') v.body.setNextKinematicTranslation(v.pos);
+    if (v.bodyType === 'kin') { const q = v.group.quaternion; v.body.setNextKinematicRotation({ x: q.x, y: q.y, z: q.z, w: q.w }); }
+  },
+  remove(v) {
+    if (v.body) { phys.colliderToVehicle.delete(v.collider.handle); phys.world.removeRigidBody(v.body); v.body = null; }
+    vehicles.scene.remove(v.group);
+    if (v.group.userData.sight) vehicles.scene.remove(v.group.userData.sight);
+    const i = vehicles.list.indexOf(v); if (i >= 0) vehicles.list.splice(i, 1);
+    if (vehicles.player === v) bus.emit('eject', v);
+  },
+
+  initTraffic() {
+    const rg = genRng;
+    const roads = city.roads;
+    const make = (kind, n) => {
+      for (let i = 0; i < n; i++) {
+        const r = roads[Math.floor(rg() * roads.length)];
+        const t = r.a + 15 + rg() * (r.b - r.a - 30);
+        const dir = rg() < 0.5 ? 1 : -1, lane = dir * r.w * 0.22;
+        const x = r.axis === 'x' ? t : r.c + lane, z = r.axis === 'x' ? r.c + lane : t;
+        const v = vehicles.spawn(kind, x, z, { traffic: true, road: r, yaw: 0, district: r.district });
+        v.dir = dir; v.lane = lane; v.t = t; v.speed = 8 + rg() * 6; v.base = v.speed;
+        vehicles.driveTraffic(v, 0);
+      }
+    };
+    make('car', 34); make('bus', 3); make('truck', 4);
+    vehicles.spawn('heli', -120, -140, { ai: 'patrol', y: 55 });
+    vehicles.spawn('heli', -170, -90, { ai: 'patrol', y: 70 });
+  },
+  driveTraffic(v, dt) {
+    const r = v.road;
+    v.t += v.dir * v.speed * dt;
+    if (v.t > r.b - 12 || v.t < r.a + 12) { v.dir = -v.dir; v.lane = -v.lane; v.t = clamp(v.t, r.a + 12, r.b - 12); }
+    if (r.axis === 'x') { v.pos.x = v.t; v.pos.z = r.c + v.lane; v.yaw = v.dir > 0 ? Math.PI / 2 : -Math.PI / 2; }
+    else { v.pos.z = v.t; v.pos.x = r.c + v.lane; v.yaw = v.dir > 0 ? 0 : Math.PI; }
+    v.pos.y = v.def.hy + 0.05;
+  },
+
+  // ---- damage ----
+  hurt(v, amount, src = '') {
+    if (v.state === 'dead' || v.state === 'dying' || amount <= 0) return;
+    v.hp -= amount; v.lastSrc = src || v.lastSrc;
+    const f = v.hp / v.maxHp;
+    v.stage = f > 0.66 ? 0 : f > 0.33 ? 1 : 2;
+    if (v.hp <= 0) { v.state = 'dying'; v.dyingT = v.occupied ? 2.2 : 1.4; v.stage = 3; if (v.occupied) audio.beep(1000, 0.4); }
+    vehicles.syncUI?.(v);
+  },
+  destroy(v) {
+    if (v.state === 'dead') return;
+    v.state = 'dead';
+    const p = v.pos;
+    const big = v.def.hp > 300 ? 2.2 : v.air ? 1.6 : 1;
+    boom(p.x, p.y, p.z, 7 * big, 55 * big, { src: 'vehicle', noMark: v.air, fire: 0.5 });
+    addStat('vehicles');
+    if (v.traffic) {
+      vehicles.aliveBy[v.district]--;
+      if (vehicles.aliveBy[v.district] <= 0 && vehicles.totalBy[v.district] > 0) unlock('cleartraffic');
+    }
+    if (v.kind === 'heli' && v.lastSrc === 'tank') unlock('tankheli');
+    if (v.sliceHit && v.kind !== 'tank') unlock('secret_slice');
+    bus.emit('vehicle_down', { v, src: v.lastSrc });
+    v.group.userData.body && (v.group.userData.body.material = wreckMat);
+    v.group.traverse((o) => { if (o.isMesh && o !== v.group.userData.body) o.material = wreckMat; });
+    if (v.occupied) bus.emit('eject', v);
+    vehicles.toDynamic(v);
+    v.body.applyImpulse({ x: rr(-1, 1) * 6 * v.body.mass(), y: 9 * v.body.mass(), z: rr(-1, 1) * 6 * v.body.mass() }, true);
+    v.body.applyTorqueImpulse({ x: rr(-1, 1) * v.body.mass() * 3, y: 0, z: rr(-1, 1) * v.body.mass() * 3 }, true);
+    v.disabled = true; v.wreckT = 0; v.air = false;
+    const wrecks = vehicles.list.filter((q) => q.state === 'dead');
+    if (wrecks.length > 24) vehicles.remove(wrecks[0]);
+  },
+  emp(x, z, r) {
+    let n = 0;
+    for (const v of vehicles.list) {
+      if (v.state === 'dead' || Math.hypot(v.pos.x - x, v.pos.z - z) > r) continue;
+      v.disabled = true; v.speed = 0; n++;
+      if (v.air) { v.air = false; v.falling = true; vehicles.toDynamic(v); v.empFall = true; if (v.occupied) bus.emit('eject', v); }
+      fx.sparks(v.pos.x, v.pos.y + 1, v.pos.z, 8, 8, 0x66ccff);
+    }
+    return n;
+  },
+  zap(v, src) { vehicles.hurt(v, v.def.hp * 0.45, src); v.disabled = true; v.speed = 0; fx.sparks(v.pos.x, v.pos.y + 1, v.pos.z, 10, 10, 0xcfe0ff); },
+  nearest(x, z, r, used) {
+    let best = null, bd = r;
+    for (const v of vehicles.list) { if (used.has(v) || v.state === 'dead') continue; const d = Math.hypot(v.pos.x - x, v.pos.z - z); if (d < bd) { bd = d; best = v; } }
+    return best;
+  },
+  anyNear(x, z, r) { for (const v of vehicles.list) if (v.pos.y < 6 && Math.hypot(v.pos.x - x, v.pos.z - z) < r && !v.air) return true; return false; },
+  pullTo(x, y, z, R, dt, eat) {
+    for (const v of vehicles.list) {
+      if (v.state === 'dead' && !v.body) continue;
+      const dx = x - v.pos.x, dy = y - v.pos.y, dz = z - v.pos.z, d = Math.hypot(dx, dy, dz);
+      if (d > R) continue;
+      if (d < eat) { vehicles.hurt(v, 9999, 'blackhole'); if (v.state === 'dying') { v.dyingT = 0; } continue; }
+      if (v.bodyType !== 'dyn') { if (v.occupied) continue; v.disabled = true; vehicles.toDynamic(v); v.air = false; }
+      const m = v.body.mass(), f = m * (30 + 500 / (d + 6)) * dt;
+      v.body.applyImpulse({ x: (dx / d) * f, y: (dy / d) * f + m * 17 * dt, z: (dz / d) * f }, true);
+    }
+  },
+  laserHit(x, z, r, dt) { for (const v of vehicles.list) if (v.state !== 'dead' && Math.hypot(v.pos.x - x, v.pos.z - z) < r + 2) vehicles.hurt(v, 400 * dt, 'laser'); },
+  clearAll() {
+    for (const v of [...vehicles.list]) vehicles.remove(v);
+    vehicles.aliveBy = {}; vehicles.totalBy = {}; vehicles.player = null;
+  },
+  update(dt) {
+    for (let i = vehicles.list.length - 1; i >= 0; i--) {
+      const v = vehicles.list[i];
+      v.age += dt;
+      if (v.traffic && v.state === 'active' && !v.disabled && v.bodyType === 'kin' && !v.occupied) { v.speed = (v.base || 10) * (v.stage >= 1 ? 0.5 : 1); vehicles.driveTraffic(v, dt); vehicles.apply(v); }
+      else if (v.ai === 'patrol' && v.state === 'active' && !v.disabled && !v.occupied && v.bodyType === 'kin') {
+        v.ang += dt * 0.12; const cx = v.district === 'downtown' ? -150 : -150, cz = -150;
+        const nx = cx + Math.cos(v.ang + v.id) * 110, nz = cz + Math.sin(v.ang + v.id) * 110;
+        v.yaw = Math.atan2(nx - v.pos.x, nz - v.pos.z); v.pos.x = nx; v.pos.z = nz; v.roll = -0.15;
+        vehicles.apply(v);
+      }
+      if (v.bodyType === 'dyn' && v.body && !v.occupiedPhysics) {
+        if (!v.body.isSleeping() || v.occupied) {
+          const t = v.body.translation(), q = v.body.rotation();
+          v.pos.set(t.x, t.y, t.z); v.group.position.set(t.x, t.y, t.z); v.group.quaternion.set(q.x, q.y, q.z, q.w);
+          if (t.y < -20) { vehicles.remove(v); continue; }
+        }
+      }
+      if (v.group.userData.rotor && v.state !== 'dead') v.group.userData.rotor.rotation.y += dt * (v.falling ? 4 : 30);
+      // visible damage stages
+      if (v.state !== 'dead') {
+        if (v.stage >= 1 && rnd() < 0.5) fx.smoke(v.pos.x, v.pos.y + 1.5, v.pos.z, 1, 2.2, 3.5, 2.5, 0.12);
+        if (v.stage >= 2) fx.fire(v.pos.x, v.pos.y + 1, v.pos.z, 1, 1.6, 3, 0.7);
+      } else {
+        v.wreckT += dt;
+        if (v.wreckT < 40) { if (rnd() < 0.15) fx.smoke(v.pos.x, v.pos.y + 1, v.pos.z, 1, 2.5, 3, 3, 0.1); }
+      }
+      if (v.state === 'dying') { v.dyingT -= dt; if (rnd() < 0.4) fx.fire(v.pos.x, v.pos.y + 1, v.pos.z, 2, 2, 4, 0.6); if (v.dyingT <= 0) vehicles.destroy(v); }
+      if (v.falling && v.bodyType === 'dyn' && v.body && v.state === 'active') {
+        const vel = v.body.linvel();
+        if (v.pos.y < v.def.hy + 1.2 && vel.y > -1) { v.falling = false; vehicles.hurt(v, 9999, v.empFall ? 'emp' : 'crash'); }
+      }
+    }
+  },
+  bodyPos(v) { return v.pos; },
+};
+
+// explosions damage and launch vehicles
+bus.on('blast', (b) => {
+  for (const v of vehicles.list) {
+    if (v.state === 'dead') continue;
+    const dx = v.pos.x - b.x, dy = v.pos.y - b.y, dz = v.pos.z - b.z, d = Math.hypot(dx, dy, dz);
+    if (d > b.radius * 1.1) continue;
+    const f = Math.pow(Math.max(0, 1 - d / (b.radius * 1.1)), 1.1);
+    let dmg = b.power * f * 0.9;
+    if (v.kind === 'tank' && !['nuke', 'blackhole', 'meteor'].includes(b.src)) dmg *= 0.12;
+    if (v.occupied && b.src === v.ownSrc) dmg *= 0.2; // own weapons barely hurt you
+    vehicles.hurt(v, dmg, b.src);
+    if (v.state !== 'dead' && f > 0.12 && !v.air && v.kind !== 'tank' && !v.occupied) {
+      vehicles.toDynamic(v); v.disabled = true;
+      const m = v.body.mass(), k = clamp(b.power * f * 0.07, 3, 26);
+      const l = d || 1;
+      v.body.applyImpulse({ x: (dx / l) * m * k, y: (dy / l) * m * k * 0.5 + m * k * 0.7, z: (dz / l) * m * k }, true);
+      v.body.applyTorqueImpulse({ x: rr(-1, 1) * m * k * 0.4, y: rr(-1, 1) * m * k * 0.3, z: rr(-1, 1) * m * k * 0.4 }, true);
+    }
+  }
+});
+bus.on('debris', (e) => {
+  for (const v of vehicles.list) {
+    if (v.state === 'dead') continue;
+    if (Math.abs(v.pos.x - e.x) < 3.2 + v.def.hz * 0.6 && Math.abs(v.pos.z - e.z) < 3.2 + v.def.hz * 0.6 && Math.abs(v.pos.y - e.y) < 3.5) {
+      if (e.p.b.sliced > 0 && G.time - e.p.b.sliced < 25) v.sliceHit = true;
+      vehicles.hurt(v, e.e * 3 + 10, 'debris');
+    }
+  }
+});

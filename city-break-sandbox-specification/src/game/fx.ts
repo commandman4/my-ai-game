@@ -1,0 +1,286 @@
+// @ts-nocheck
+import * as THREE from 'three';
+import { G, rnd, clamp, _c1 } from './core';
+import { ui } from './store';
+import { COLORBLIND_DUST } from './config';
+
+const VERT = `
+attribute float aSize; attribute vec4 aCol; varying vec4 vC; uniform float uScale;
+void main(){ vC=aCol; vec4 mv=modelViewMatrix*vec4(position,1.0);
+  gl_PointSize=min(256.0, aSize*uScale/max(0.1,-mv.z)); gl_Position=projectionMatrix*mv; }`;
+const FRAG = `
+varying vec4 vC;
+void main(){ vec2 p=gl_PointCoord-0.5; float d=length(p);
+  float a=smoothstep(0.5,0.12,d);
+  gl_FragColor=vec4(vC.rgb, vC.a*a); if(gl_FragColor.a<0.004) discard; }`;
+
+class Particles {
+  max: number; points: THREE.Points; pos: Float32Array; col: Float32Array; size: Float32Array;
+  vel: Float32Array; life: Float32Array; maxLife: Float32Array; grow: Float32Array; drag: Float32Array; grav: Float32Array;
+  a0: Float32Array; s0: Float32Array; cur = 0; alive = 0;
+  constructor(max: number, additive: boolean, uniforms: any) {
+    this.max = max;
+    this.pos = new Float32Array(max * 3); this.col = new Float32Array(max * 4); this.size = new Float32Array(max);
+    this.vel = new Float32Array(max * 3); this.life = new Float32Array(max); this.maxLife = new Float32Array(max);
+    this.grow = new Float32Array(max); this.drag = new Float32Array(max); this.grav = new Float32Array(max);
+    this.a0 = new Float32Array(max); this.s0 = new Float32Array(max);
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aCol', new THREE.BufferAttribute(this.col, 4).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aSize', new THREE.BufferAttribute(this.size, 1).setUsage(THREE.DynamicDrawUsage));
+    const m = new THREE.ShaderMaterial({
+      vertexShader: VERT, fragmentShader: FRAG, uniforms, transparent: true, depthWrite: false,
+      blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+    });
+    this.points = new THREE.Points(g, m);
+    this.points.frustumCulled = false;
+    this.points.renderOrder = additive ? 3 : 2;
+  }
+  spawn(x, y, z, vx, vy, vz, life, size, r, g, b, a, grow = 0, drag = 0.5, grav = 0) {
+    const i = this.cur; this.cur = (this.cur + 1) % this.max;
+    const i3 = i * 3, i4 = i * 4;
+    this.pos[i3] = x; this.pos[i3 + 1] = y; this.pos[i3 + 2] = z;
+    this.vel[i3] = vx; this.vel[i3 + 1] = vy; this.vel[i3 + 2] = vz;
+    this.life[i] = life; this.maxLife[i] = life; this.s0[i] = size; this.grow[i] = grow; this.drag[i] = drag; this.grav[i] = grav;
+    this.col[i4] = r; this.col[i4 + 1] = g; this.col[i4 + 2] = b; this.a0[i] = a; this.col[i4 + 3] = a;
+    this.size[i] = size;
+  }
+  update(dt: number) {
+    let n = 0;
+    const { pos, vel, life, maxLife, size, s0, grow, drag, grav, col, a0 } = this;
+    for (let i = 0; i < this.max; i++) {
+      const l = life[i];
+      if (l <= 0) { if (size[i] !== 0) { size[i] = 0; col[i * 4 + 3] = 0; } continue; }
+      n++;
+      life[i] = l - dt;
+      const k = 1 - Math.min(1, drag[i] * dt), i3 = i * 3;
+      vel[i3] *= k; vel[i3 + 1] = vel[i3 + 1] * k + grav[i] * dt; vel[i3 + 2] *= k;
+      pos[i3] += vel[i3] * dt; pos[i3 + 1] += vel[i3 + 1] * dt; pos[i3 + 2] += vel[i3 + 2] * dt;
+      if (pos[i3 + 1] < 0.05 && grav[i] !== 0) { pos[i3 + 1] = 0.05; vel[i3 + 1] *= -0.2; }
+      const age = 1 - life[i] / maxLife[i];
+      size[i] = s0[i] * (1 + grow[i] * age);
+      col[i * 4 + 3] = a0[i] * (age < 0.1 ? age * 10 : 1 - (age - 0.1) / 0.9);
+    }
+    this.alive = n;
+    const g = this.points.geometry;
+    g.attributes.position.needsUpdate = true; g.attributes.aCol.needsUpdate = true; g.attributes.aSize.needsUpdate = true;
+  }
+}
+
+export const fx: any = {
+  hooks: { burn: null, spread: null, crater: null },
+  trauma: 0, rumble: 0, t: 0,
+  fires: [] as any[],
+  effects: [] as any[],
+  init(scene: THREE.Scene) {
+    fx.scene = scene;
+    fx.uniforms = { uScale: { value: 800 } };
+    fx.dustP = new Particles(2600, false, fx.uniforms);
+    fx.glowP = new Particles(1800, true, fx.uniforms);
+    scene.add(fx.dustP.points, fx.glowP.points);
+    // pooled explosion light (the only extra light)
+    fx.light = new THREE.PointLight(0xffa860, 0, 400, 2);
+    fx.lightI = 0; fx.lightColor = new THREE.Color(0xffa860);
+    scene.add(fx.light);
+    // rings
+    const rg = new THREE.RingGeometry(0.92, 1, 64); rg.rotateX(-Math.PI / 2);
+    fx.rings = [];
+    for (let i = 0; i < 10; i++) {
+      const m = new THREE.Mesh(rg, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }));
+      m.visible = false; m.userData = { life: 0, max: 1, r: 1 }; m.renderOrder = 4; scene.add(m); fx.rings.push(m);
+    }
+    const sg = new THREE.SphereGeometry(1, 28, 18);
+    fx.domes = [];
+    for (let i = 0; i < 3; i++) {
+      const m = new THREE.Mesh(sg, new THREE.MeshBasicMaterial({ color: 0xfff0c0, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+      m.visible = false; m.userData = { life: 0, max: 1, r: 1 }; m.renderOrder = 4; scene.add(m); fx.domes.push(m);
+    }
+    // bolts
+    fx.bolts = [];
+    for (let i = 0; i < 12; i++) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(24 * 3), 3));
+      const l = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xbfd8ff, transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false }));
+      l.visible = false; l.frustumCulled = false; l.userData = { life: 0 }; scene.add(l); fx.bolts.push(l);
+    }
+    // scorch decals
+    const dg = new THREE.CircleGeometry(1, 20); dg.rotateX(-Math.PI / 2);
+    fx.decals = []; fx.decalI = 0;
+    for (let i = 0; i < 40; i++) {
+      const m = new THREE.Mesh(dg, new THREE.MeshBasicMaterial({ color: 0x050505, transparent: true, opacity: 0.55, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+      m.visible = false; m.position.y = 0.06; scene.add(m); fx.decals.push(m);
+    }
+  },
+  q() { return (G.settings?.particles ?? 1) * (G.quality ?? 1); },
+  palette(c: number) {
+    if (G.settings?.cbSafe) { // no-red/no-green option: map warm and green dusts to blue/yellow
+      const col = new THREE.Color(c); const h = {}; col.getHSL(h);
+      if (h.h < 0.45) { col.setHSL(0.13, 0.6, Math.max(0.35, h.l)); } return col;
+    }
+    return new THREE.Color(c);
+  },
+  dust(x, y, z, color, n = 8, size = 4, spread = 4, up = 1.5, life = 2.5) {
+    n = Math.ceil(n * fx.q()); if (n < 1) return;
+    const c = fx.palette(color);
+    for (let i = 0; i < n; i++) {
+      const a = rnd() * 6.283, s = rnd() * spread;
+      fx.dustP.spawn(x + (rnd() - 0.5) * size * 0.4, y + rnd() * size * 0.3, z + (rnd() - 0.5) * size * 0.4,
+        Math.cos(a) * s, rnd() * up + 0.3, Math.sin(a) * s, life * (0.6 + rnd() * 0.8), size * (0.6 + rnd() * 0.8),
+        c.r * (0.85 + rnd() * 0.3), c.g * (0.85 + rnd() * 0.3), c.b * (0.85 + rnd() * 0.3), 0.55, 1.6, 0.9, 0);
+    }
+  },
+  smoke(x, y, z, n = 3, size = 3, rise = 5, life = 4, dark = 0.25) {
+    n = Math.ceil(n * fx.q()); if (n < 1) return;
+    const cb = G.settings?.cbSafe;
+    for (let i = 0; i < n; i++) {
+      const g = dark + rnd() * 0.1;
+      fx.dustP.spawn(x + (rnd() - 0.5) * size, y, z + (rnd() - 0.5) * size, (rnd() - 0.5) * 2, rise * (0.6 + rnd() * 0.6), (rnd() - 0.5) * 2,
+        life * (0.7 + rnd() * 0.6), size * (0.7 + rnd() * 0.6), g, cb ? g + 0.05 : g, cb ? g + 0.1 : g, 0.5, 2.2, 0.4, 0);
+    }
+  },
+  fire(x, y, z, n = 3, size = 2, rise = 4, life = 1) {
+    n = Math.ceil(n * fx.q()); if (n < 1) return;
+    const cb = G.settings?.cbSafe;
+    for (let i = 0; i < n; i++) {
+      const t = rnd();
+      fx.glowP.spawn(x + (rnd() - 0.5) * size, y + rnd() * size * 0.3, z + (rnd() - 0.5) * size, (rnd() - 0.5) * size, rise * (0.5 + rnd()), (rnd() - 0.5) * size,
+        life * (0.5 + rnd() * 0.7), size * (0.6 + rnd() * 0.7), 1, cb ? 0.85 : 0.35 + t * 0.4, cb ? 0.2 : 0.05 + t * 0.1, 0.9, -0.3, 0.5, 0);
+    }
+  },
+  fireball(x, y, z, r, n = 40) {
+    n = Math.ceil(n * fx.q());
+    for (let i = 0; i < n; i++) {
+      const a = rnd() * 6.283, e = (rnd() - 0.2) * 1.5, s = r * (0.6 + rnd() * 1.6);
+      const t = rnd();
+      fx.glowP.spawn(x, y + 0.5, z, Math.cos(a) * Math.cos(e) * s, Math.sin(e) * s + r * 0.5, Math.sin(a) * Math.cos(e) * s, 0.5 + rnd() * 0.8, r * (0.35 + rnd() * 0.4),
+        1, 0.55 + t * 0.35, 0.1 + t * 0.2, 1, 0.8, 2.2, 0);
+    }
+    fx.smoke(x, y + 1, z, Math.ceil(n * 0.4), r * 0.7, r * 0.4, 4 + r * 0.1, 0.18);
+  },
+  sparks(x, y, z, n = 10, speed = 15, color = 0xffd070) {
+    n = Math.ceil(n * fx.q());
+    _c1.set(color);
+    for (let i = 0; i < n; i++) {
+      const a = rnd() * 6.283, e = rnd() * 1.4, s = speed * (0.3 + rnd());
+      fx.glowP.spawn(x, y, z, Math.cos(a) * Math.cos(e) * s, Math.sin(e) * s + 4, Math.sin(a) * Math.cos(e) * s, 0.4 + rnd() * 0.8, 0.35, _c1.r, _c1.g, _c1.b, 1, -0.4, 0.2, -18);
+    }
+  },
+  ring(x, y, z, r, dur = 0.8, color = 0xffffff, opacity = 0.7) {
+    const m = fx.rings.find((q) => !q.visible); if (!m) return;
+    m.visible = true; m.position.set(x, y + 0.3, z); m.material.color.set(color);
+    m.userData = { life: dur, max: dur, r, op: opacity }; m.scale.setScalar(1);
+  },
+  dome(x, y, z, r, dur = 1.2, color = 0xfff0c0) {
+    const m = fx.domes.find((q) => !q.visible); if (!m) return;
+    m.visible = true; m.position.set(x, y, z); m.material.color.set(color);
+    m.userData = { life: dur, max: dur, r }; m.scale.setScalar(1);
+  },
+  flash(x, y, z, intensity, color = 0xffa860) {
+    if (intensity > fx.lightI * 0.7) {
+      fx.light.position.set(x, y + 4, z); fx.lightI = intensity; fx.lightColor.set(color);
+    }
+  },
+  screenFlash(a: number) { G.flash = Math.max(G.flash || 0, a); },
+  shake(amount: number) { fx.trauma = Math.min(1, fx.trauma + amount * (G.settings?.reducedMotion ? 0.25 : 1)); },
+  shakeAt(x, y, z, power, mass = 1) {
+    const f = G.focus; if (!f) return;
+    const d = Math.hypot(x - f.x, y - f.y, z - f.z);
+    const a = clamp(power / 600, 0, 1.2) * Math.min(1, 220 / (d + 40) ) * mass;
+    fx.shake(a);
+  },
+  rumbleAdd(v: number) { fx.rumble = Math.min(1, Math.max(fx.rumble, v)); },
+  decal(x, z, r) {
+    const m = fx.decals[fx.decalI++ % fx.decals.length];
+    m.visible = true; m.position.x = x; m.position.z = z; m.scale.setScalar(r); m.rotation.y = rnd() * 6;
+  },
+  clearDecals() { fx.decals.forEach((d) => (d.visible = false)); },
+  bolt(a, b, color = 0xbfd8ff) {
+    const l = fx.bolts.find((q) => q.userData.life <= 0); if (!l) return;
+    const p = l.geometry.attributes.position.array; const N = 24;
+    for (let i = 0; i < N; i++) {
+      const t = i / (N - 1), j = i === 0 || i === N - 1 ? 0 : 1.2;
+      p[i * 3] = a.x + (b.x - a.x) * t + (rnd() - 0.5) * j;
+      p[i * 3 + 1] = a.y + (b.y - a.y) * t + (rnd() - 0.5) * j;
+      p[i * 3 + 2] = a.z + (b.z - a.z) * t + (rnd() - 0.5) * j;
+    }
+    l.geometry.attributes.position.needsUpdate = true; l.material.color.set(color);
+    l.visible = true; l.userData.life = 0.18; l.material.opacity = 1;
+  },
+  addFire(x, y, z, piece = null, src = 'fire') {
+    if (fx.fires.some((f) => Math.hypot(f.x - x, f.z - z) < 2.5 && Math.abs(f.y - y) < 4)) return null;
+    if (fx.fires.length >= 6) fx.fires.shift();
+    const f = { x, y, z, piece, t: 0, life: 22 + rnd() * 10, spread: 1 + rnd(), src, acc: 0 };
+    fx.fires.push(f);
+    return f;
+  },
+  clearFires() { fx.fires.length = 0; },
+  add(effect: any) { fx.effects.push(effect); },
+  reset() {
+    fx.fires.length = 0; fx.effects.length = 0; fx.trauma = 0; fx.rumble = 0; fx.lightI = 0;
+    fx.dustP.life.fill(0); fx.glowP.life.fill(0);
+    fx.rings.forEach((r) => (r.visible = false)); fx.domes.forEach((r) => (r.visible = false));
+    fx.bolts.forEach((b) => { b.visible = false; b.userData.life = 0; });
+    fx.clearDecals();
+  },
+  update(dt: number, camera: THREE.PerspectiveCamera, height: number) {
+    fx.t += dt;
+    fx.uniforms.uScale.value = (height * 0.5) / Math.tan((camera.fov * Math.PI) / 360);
+    fx.dustP.update(dt); fx.glowP.update(dt);
+    // light
+    fx.lightI *= Math.exp(-dt * 5);
+    fx.light.intensity = fx.lightI < 5 ? 0 : fx.lightI; fx.light.color.copy(fx.lightColor);
+    for (const m of fx.rings) if (m.visible) {
+      const u = m.userData; u.life -= dt; if (u.life <= 0) { m.visible = false; continue; }
+      const k = 1 - u.life / u.max;
+      m.scale.setScalar(Math.max(0.5, u.r * (1 - Math.pow(1 - k, 2.5))));
+      m.material.opacity = u.op * (1 - k);
+    }
+    for (const m of fx.domes) if (m.visible) {
+      const u = m.userData; u.life -= dt; if (u.life <= 0) { m.visible = false; continue; }
+      const k = 1 - u.life / u.max;
+      m.scale.setScalar(Math.max(0.5, u.r * (1 - Math.pow(1 - k, 3))));
+      m.material.opacity = 0.7 * (1 - k) * (1 - k);
+    }
+    for (const b of fx.bolts) if (b.visible) {
+      b.userData.life -= dt; b.material.opacity = Math.max(0, b.userData.life / 0.18);
+      if (b.userData.life <= 0) b.visible = false;
+    }
+    // persistent fires (budget six)
+    for (let i = fx.fires.length - 1; i >= 0; i--) {
+      const f = fx.fires[i];
+      f.t += dt; f.acc += dt;
+      if (f.piece && f.piece.state === 3) { f.life = Math.min(f.life, f.t + 2); }
+      if (f.t > f.life) { fx.fires.splice(i, 1); continue; }
+      if (f.acc > 0.06) {
+        f.acc = 0;
+        fx.fire(f.x, f.y, f.z, 2, 2.4, 4.5, 1.1);
+        if (rnd() < 0.5) fx.smoke(f.x, f.y + 2, f.z, 1, 3.5, 6, 5, 0.18);
+      }
+      if (fx.hooks.burn && f.piece) fx.hooks.burn(f.piece, dt);
+      f.spread -= dt;
+      if (f.spread <= 0) {
+        f.spread = 1.5 + rnd() * 2;
+        if (fx.hooks.spread) fx.hooks.spread(f);
+      }
+    }
+    for (let i = fx.effects.length - 1; i >= 0; i--) if (fx.effects[i].update(dt) === false) fx.effects.splice(i, 1);
+    // trauma decay
+    fx.trauma = Math.max(0, fx.trauma - dt * 1.4);
+    fx.rumble = Math.max(0, fx.rumble - dt * 0.5);
+    if (G.flash > 0.002) G.flash = Math.max(0, G.flash - dt * 1.6);
+  },
+  // camera shake offset (impact = noisy, rumble = low-frequency drift)
+  shakeOffset(out: THREE.Vector3) {
+    const s = (G.settings?.shake ?? 1) * (G.settings?.reducedMotion ? 0.2 : 1);
+    const tr = fx.trauma * fx.trauma * s;
+    const t = fx.t;
+    out.set(
+      (rnd() - 0.5) * 2 * tr * 1.6 + Math.sin(t * 7.1) * fx.rumble * 0.5 * s,
+      (rnd() - 0.5) * 2 * tr * 1.6 + Math.sin(t * 5.3 + 1) * fx.rumble * 0.5 * s,
+      (rnd() - 0.5) * 2 * tr * 1.6 + Math.sin(t * 6.1 + 2) * fx.rumble * 0.4 * s,
+    );
+    return out;
+  },
+  count() { return fx.dustP.alive + fx.glowP.alive; },
+};
+export { COLORBLIND_DUST };
