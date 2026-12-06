@@ -7,12 +7,12 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { G, phys, initPhysics, raycast, clamp, lerp, bus } from './core';
-import { WORLD, TOOL_BY_ID, QUALITY_TIERS } from './config';
+import { WORLD, CAMERA, TOOL_BY_ID, QUALITY_TIERS } from './config';
 import { ui, persist, savePersist, wipe } from './store';
 import { fx } from './fx';
 import { audio } from './audio';
 import { buildCity, city } from './city';
-import { W, updatePieces, resetPieces } from './pieces';
+import { W, updatePieces, resetPieces, streamBuildings } from './pieces';
 import { initDestruct, updateDestruct, resetDestruct } from './destruct';
 import { weapons } from './weapons';
 import { disasters } from './disasters';
@@ -21,7 +21,11 @@ import { pvt } from './vehicleTools';
 import { peds } from './peds';
 import { GodCamera } from './camera';
 import { feed, wireFeed } from './feed';
-import { flushStats, addStat, resetSession, unlock } from './stats';
+import { flushStats, addStat, resetSession, unlock, session } from './stats';
+import { atmosphere } from './atmosphere';
+import { director } from './ai';
+import { challenges, CHALLENGES } from './challenges';
+import { runGeometryAudit, highlightAuditOffenders, clearAuditMarkers, printAuditReport } from './audit';
 
 const _ray = new THREE.Raycaster();
 const _sky = new THREE.Color();
@@ -79,24 +83,24 @@ export const game: any = {
       canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); console.warn('[gl] context lost'); }, sig);
       canvas.addEventListener('webglcontextrestored', () => console.info('[gl] context restored'), sig);
       const scene = new THREE.Scene(); G.scene = scene;
-      scene.background = new THREE.Color(0x9fc4e4); scene.fog = new THREE.Fog(0x9fc4e4, 400, 1800);
-      const camera = new THREE.PerspectiveCamera(50, 1, 1, 4500); G.camera = camera;
+      const camera = new THREE.PerspectiveCamera(50, 1, CAMERA.near, CAMERA.far); G.camera = camera;
       game.cam = new GodCamera(camera);
-      const sun = new THREE.DirectionalLight(0xfff0dc, 3.1); sun.castShadow = true;
+      const sun = new THREE.DirectionalLight(0xfff3e0, 3.2); sun.castShadow = true;
       sun.shadow.mapSize.set(2048, 2048); sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.5; sun.shadow.radius = 2.5;
       scene.add(sun, sun.target); game.sun = sun;
-      game.hemi = new THREE.HemisphereLight(0xbfd8ff, 0x6b6358, 1.0); scene.add(game.hemi);
+      game.hemi = new THREE.HemisphereLight(0xc8e0ff, 0x6a6357, 1.05); scene.add(game.hemi);
+      atmosphere.init(scene, renderer);
       fx.init(scene);
       fx.hooks.crater = city.crater;
       buildCity(scene);
       initDestruct();
       weapons.init(scene); disasters.init(scene); vehicles.init(scene);
-      vehicles.initTraffic(); peds.init(scene);
+      vehicles.initTraffic(); peds.init(scene); director.init();
       wireFeed((x, z) => city.districtAt(x, z).name);
       // reticle
       const rg = new THREE.RingGeometry(0.97, 1, 64); rg.rotateX(-Math.PI / 2);
       game.reticle = new THREE.Mesh(rg, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.55, depthTest: false }));
-      game.reticle.renderOrder = 10; game.reticle.visible = false; scene.add(game.reticle);
+      game.reticle.renderOrder = 10; game.reticle.visible = false; game.reticle.userData.allowFlat = true; scene.add(game.reticle);
       // post chain: probe HalfFloat + MSAA support with safe fallback
       const gl = renderer.getContext();
       const isWebGL2 = renderer.capabilities.isWebGL2;
@@ -139,7 +143,9 @@ export const game: any = {
     game.laserActive = false;
     try {
       pvt.exit(false, false); pvt.reset();
-      weapons.reset(); disasters.reset(); vehicles.clearAll(); fx.reset();
+      weapons.reset(); disasters.reset(); director.reset(); vehicles.clearAll(); fx.reset();
+      if (G.scene) clearAuditMarkers(G.scene);
+      atmosphere.dispose();
     } catch { /* ignore during teardown */ }
     if (game.reticle) { game.reticle.geometry?.dispose(); game.reticle.material?.dispose(); game.reticle = null; }
     if (game.composer && game.composer.dispose) { game.composer.dispose(); game.composer = null; }
@@ -180,11 +186,65 @@ export const game: any = {
     if (game.sun) game.sun.castShadow = s.shadows;
     if (game.bloom) game.bloom.enabled = s.bloom && tier.bloom;
     if (game.post) game.post.uniforms.uVig.value = s.vignette ? 1 : 0;
+    if (G.scene) atmosphere.apply(s.tod || 'noon', s.weather || 'clear', G.scene, game.sun, game.hemi, G.renderer, game.bloom);
     game.resize();
     document.documentElement.style.setProperty('--feed-size', s.feedSize + 'px');
   },
   setSettings(p: any) {
     Object.assign(persist.settings, p); ui.set({ settings: { ...persist.settings } }); savePersist(true); game.applySettings();
+  },
+  cycleTod() {
+    const order = ['dawn', 'noon', 'dusk'];
+    const cur = ui.get().settings.tod || 'noon';
+    game.setSettings({ tod: order[(order.indexOf(cur) + 1) % order.length] });
+  },
+  cycleWeather() {
+    const order = ['clear', 'rain', 'storm'];
+    const cur = ui.get().settings.weather || 'clear';
+    game.setSettings({ weather: order[(order.indexOf(cur) + 1) % order.length] });
+  },
+  toggleAudit() {
+    if (!G.scene) return;
+    const on = !ui.get().auditOn;
+    if (on) {
+      const rep = runGeometryAudit(G.scene, (x, z) => city.groundY(x, z), { decals: fx.decals });
+      printAuditReport(rep, 'F4-audit');
+      highlightAuditOffenders(G.scene, rep);
+      ui.set({ auditOn: true, auditOffenders: rep.totalOffenders });
+    } else {
+      clearAuditMarkers(G.scene);
+      ui.set({ auditOn: false });
+    }
+  },
+  toggleRefCube() {
+    if (!city.refCube) return;
+    const on = !city.refCube.visible;
+    city.refCube.visible = on;
+    if (on && G.focus) city.refCube.position.set(G.focus.x, 0.9, G.focus.z);
+    ui.set({ refCubeOn: on });
+  },
+  startChallenge(id: string) {
+    const def = CHALLENGES.find((c) => c.id === id);
+    if (!def) return;
+    game.reset();
+    game.setSettings({ tod: def.tod, weather: def.weather });
+    if (game.cam) {
+      game.cam.focus(new THREE.Vector3(def.focus[0], 0, def.focus[1]), def.dist);
+      streamBuildings(def.focus[0], def.focus[1], Infinity);
+    }
+    if (def.toolHint) game.selectTool(def.toolHint);
+    challenges.start(id, session.damage || 0);
+    ui.set({ screen: 'none', prevScreen: 'none' });
+  },
+  stopChallenge() { challenges.stop(); },
+  jumpToDistrict(id: string) {
+    const spots: Record<string, [number, number, number]> = {
+      downtown: [0, -150, 320], spire: [0, -600, 340], harbour: [580, -340, 420],
+      old: [-150, 150, 260], industrial: [380, 150, 380], residential: [-600, 0, 380],
+      airport: [-600, -560, 440], riverford: [0, 410, 460],
+    };
+    const s = spots[id];
+    if (s && game.cam) game.cam.focus(new THREE.Vector3(s[0], 0, s[1]), s[2]);
   },
 
   // ---------- tools ----------
@@ -205,11 +265,14 @@ export const game: any = {
     game.laserActive = false; game.acc = 0;
     game.I.left = false; game.I.right = false;
     pvt.exit(false, false); pvt.reset();
+    director.reset();
     vehicles.clearAll(); weapons.reset(); disasters.reset();
     resetPieces(); resetDestruct(); fx.reset(); city.resetGround();
+    if (G.scene && ui.get().auditOn) clearAuditMarkers(G.scene);
     vehicles.initTraffic(); peds.reset(); feed.clear();
+    challenges.stop();
     resetSession();
-    ui.set({ vehicle: null, c4: 0 });
+    ui.set({ vehicle: null, c4: 0, snapshots: 0, responderStage: 0, spectacleLocked: false, bridgesIntact: city.bridges.length, auditOn: false });
     G.thermal = false; G.flash = 0;
     addStat('resets');
     game.cam.setChase(false);
@@ -246,7 +309,8 @@ export const game: any = {
     if (!id || !hit) return;
     const t = TOOL_BY_ID[id], mult = persist.power[id] || 1;
     if (t.cat === 'vehicle') {
-      const sx = clamp(hit.point.x, -320, 320), sz = clamp(hit.point.z, -320, 320);
+      const lim = WORLD.bounds - 16;
+      const sx = clamp(hit.point.x, -lim, lim), sz = clamp(hit.point.z, -lim, lim);
       const minAir = id === 'heli' ? 28 : id === 'saucer' ? 45 : id === 'plane' ? 80 : id === 'gunship' ? 140 : 0;
       const opt: any = { yaw: Math.atan2(game.cam.target.x - sx, game.cam.target.z - sz) + Math.PI };
       if (minAir > 0) opt.y = Math.max(minAir, hit.point.y + 18);
@@ -263,7 +327,7 @@ export const game: any = {
     const c = G.camera;
     const ray = _ray; ray.setFromCamera(game.ndc, c);
     const o = ray.ray.origin, d = ray.ray.direction;
-    let hit = raycast(o, d, 3000, pvt.v ? pvt.v.collider : undefined);
+    let hit = raycast(o, d, 3500, pvt.v ? pvt.v.collider : undefined, pvt.v ? { excludeRigidBody: pvt.v.body } : undefined);
     if (!hit && d.y < -0.001) {
       const t = -o.y / d.y;
       if (t > 0) {
@@ -346,19 +410,21 @@ export const game: any = {
       }
       if (scr !== 'none') return;
       if (k === 'Space' && tag === 'BUTTON') return;
-      if (['Space', 'ArrowUp', 'ArrowDown', 'F3', 'Backspace'].includes(k)) e.preventDefault();
+      if (['Space', 'ArrowUp', 'ArrowDown', 'F3', 'F4', 'Backspace'].includes(k)) e.preventDefault();
       I.keys.add(k);
       if (e.repeat) return;
       if (pvt.v && pvt.key(k)) return;
       if (k === 'KeyG') { game.detonate(); return; }
       if (k === 'KeyZ') { game.toggleSlow(); return; }
-      if (k === 'KeyV') { game.sunGoal = game.sunGoal < 0.5 ? 0.82 : 0.3; return; }
-      if (k === 'F3') { ui.set({ showDebug: !ui.get().showDebug }); return; }
+      if (k === 'KeyV') { game.cycleTod(); return; }
+      if (k === 'KeyU') { game.cycleWeather(); return; }
+      if (k === 'F3') { if (e.shiftKey) game.toggleRefCube(); else ui.set({ showDebug: !ui.get().showDebug }); return; }
+      if (k === 'F4') { game.toggleAudit(); return; }
       if (k === 'Backspace') { game.reset(); return; }
       if (pvt.v) return;
       if (k === 'Space') { if (game.pick) game.cam.focus(game.pick.point); }
-      else if (k === 'KeyC') { game.cam.cinematic(); game.sunGoal = 0.3; }
-      else if (k.startsWith('Digit')) { const n = +k.slice(5) - 1; const list = ['tnt', 'c4', 'mine', 'rocket', 'missile', 'nuke', 'meteor', 'laser', 'blackhole']; if (list[n]) game.selectTool(list[n]); }
+      else if (k === 'KeyC') { game.cam.cinematic(); game.setSettings({ tod: 'dusk' }); }
+      else if (k.startsWith('Digit')) { const n = +k.slice(5) - 1; const list = ['tnt', 'c4', 'mine', 'rocket', 'crane', 'missile', 'nuke', 'tunneler', 'levitator']; if (list[n]) game.selectTool(list[n]); }
     }, sig);
     window.addEventListener('keyup', (e) => { I.keys.delete(e.code); }, sig);
     window.addEventListener('blur', () => { I.keys.clear(); I.left = I.right = false; if (game.laserActive) { weapons.laserEnd(); game.laserActive = false; } }, sig);
@@ -395,8 +461,14 @@ export const game: any = {
     if (dt > 0) {
       G.time += dt;
       pvt.tick(dt, I);
+      G.playerSpeed = pvt.v ? Math.abs(pvt.v.spd || pvt.v.speed || (pvt.v.vel ? pvt.v.vel.length() : 0)) : 0;
       weapons.update(dt); disasters.update(dt);
       vehicles.update(dt); peds.update(dt);
+      director.update(dt, G.camera);
+      // Stream LOD0 <-> LOD1 buildings smoothly around camera focus w/ hysteresis
+      const f = G.focus || _zero;
+      const tier = QUALITY_TIERS[game.tierIdx];
+      streamBuildings(f.x, f.z, WORLD.stream.maxOpsPerFrame, tier.promoteDist, tier.demoteDist);
       // physics: fixed rate, scaled sim step
       game.acc = (game.acc || 0) + rawDt;
       const h = WORLD.step;
@@ -406,6 +478,8 @@ export const game: any = {
       if (steps === 3) game.acc = 0;
       if (steps > 0) game.physMs = lerp(game.physMs, (performance.now() - p0) / steps, 0.1);
       updatePieces(dt); updateDestruct();
+      atmosphere.update(dt, f, fx, (bx, bz) => weapons.lightning(bx, 1, bz, 48, 'lightning', 8, 22, 1.3));
+      challenges.update(dt, session.damage || 0);
       fx.update(dt, G.camera, G.pixH || window.innerHeight);
     } else fx.update(0, G.camera, G.pixH || window.innerHeight);
     feed.update(rawDt);
@@ -433,31 +507,27 @@ export const game: any = {
     if (game.audioT <= 0) { game.audioT = 0.1; audio.setCollapse(dt > 0 ? W.awake : 0); }
     // stats flush 2 Hz (playTime ticks only while actively playing)
     game.statsT -= rawDt;
-    if (game.statsT <= 0) { game.statsT = 0.5; flushStats(0.5, scr === 'none'); }
+    if (game.statsT <= 0) {
+      game.statsT = 0.5;
+      flushStats(0.5, scr === 'none');
+      const intact = city.bridges.reduce((acc: number, b: any) => acc + (b.intact ? 1 : 0), 0);
+      ui.set({ responderStage: director.stage, spectacleLocked: director.spectacleLocked, bridgesIntact: intact, snapshots: W.snapshots.length });
+    }
     G.renderer.info.reset();
     game.composer.render(rawDt);
     const ms = performance.now() - t0;
     game.perf(rawDt, ms);
   },
-  updateLook(dt) {
+  updateLook(_dt) {
     const sun = game.sun;
-    game.sunElev = lerp(game.sunElev, game.sunGoal, 1 - Math.exp(-dt * 1.5));
-    const e = game.sunElev, az = 0.9;
     const f = G.focus || _zero;
-    const S = clamp((G.camDist || 300) * 0.95, 60, 460);
-    sun.position.set(f.x + Math.cos(az) * Math.cos(e) * 600, Math.sin(e) * 600, f.z + Math.sin(az) * Math.cos(e) * 600);
+    const S = clamp((G.camDist || 300) * 0.9, 70, 480);
+    const sd = atmosphere.sunDir;
+    sun.position.set(f.x + sd.x * 650, Math.max(80, sd.y * 650), f.z + sd.z * 650);
     sun.target.position.set(f.x, 0, f.z);
-    const kSun = clamp((e - 0.2) / 0.6, 0, 1);
-    sun.intensity = lerp(1.6, 3.1, kSun);
-    sun.color.setHSL(lerp(0.07, 0.1, kSun), 0.7, 0.9);
     const sc = sun.shadow.camera;
-    if (Math.abs(sc.right - S) > S * 0.06) { sc.left = -S; sc.right = S; sc.top = S; sc.bottom = -S; sc.near = 10; sc.far = 1400; sc.updateProjectionMatrix(); }
-    _sky.setHSL(0.58, 0.45, lerp(0.5, 0.68, kSun));
-    if (e < 0.5) _sky.lerp(_warmSky, (0.5 - e) * 1.4);
-    G.scene.background.copy(_sky); G.scene.fog.color.copy(_sky);
-    const dist = G.camDist || 300;
-    G.scene.fog.near = dist * 0.8 + 100; G.scene.fog.far = dist * 3.6 + 1200;
-    game.hemi.intensity = lerp(0.55, 1.0, kSun);
+    if (Math.abs(sc.right - S) > S * 0.06) { sc.left = -S; sc.right = S; sc.top = S; sc.bottom = -S; sc.near = 10; sc.far = 1600; sc.updateProjectionMatrix(); }
+    void _sky; void _warmSky;
   },
   // adaptive quality with hysteresis + frame metrics
   perf(rawDt, ms) {
@@ -482,7 +552,7 @@ export const game: any = {
       const info = G.renderer.info;
       const fps = avg > 0.01 ? 1000 / avg : 0;
       game.metrics = { fps, ms: avg, ms300: mean300, frameWork: ms, calls: info.render.calls, tris: info.render.triangles, geos: info.memory.geometries, tex: info.memory.textures, bodies: phys.world.bodies.len(), colliders: phys.world.colliders.len(), awake: W.awake, dyn: W.dynCount, physMs: game.physMs, heap: performance.memory ? performance.memory.usedJSHeapSize / 1048576 : 0, particles: fx.count(), tier: QUALITY_TIERS[game.tierIdx].name };
-      if (ui.get().showDebug) { const m = game.metrics; ui.set({ perf: { fps: m.fps, ms: m.ms, bodies: m.bodies, active: m.awake, calls: m.calls, tris: m.tris, tier: m.tier, physMs: m.physMs, mem: m.heap, particles: m.particles } }); }
+      if (ui.get().showDebug) { const m = game.metrics; ui.set({ perf: { fps: m.fps, ms: m.ms, bodies: m.bodies, active: m.awake, calls: m.calls, tris: m.tris, tier: m.tier, physMs: m.physMs, mem: m.heap, particles: m.particles, lod0: W.promotedCount, lodTotal: W.buildings.length } }); }
     }
   },
 };

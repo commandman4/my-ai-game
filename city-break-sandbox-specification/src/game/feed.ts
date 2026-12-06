@@ -136,5 +136,7 @@ export function wireFeed(getDistrict: (x: number, z: number) => string) {
   bus.on('emp', (e) => feed.push('emp', { district: D(e), mag: 3 }));
   bus.on('prop', (e) => { if (e.kind !== 'tree') feed.push('prop', { district: D(e), mag: 1.3 }); });
   bus.on('flattened', (e) => feed.push('building_down', { name: 'the last building', district: DISTRICT_LABEL[e.district] || e.district, mag: 7 }));
+  bus.on('bridge_down', (e) => feed.push('building_down', { name: e?.b?.name || 'a Riverford bridge', district: 'Riverford', mag: 7 }));
+  bus.on('spire_hollowed', () => feed.push('building_down', { name: 'The Grand Spire shell (core still standing!)', district: 'The Spire', mag: 8 }));
   bus.on('peds', (e) => { if (rnd() < 0.35) feed.push('grief', { district: D(e), mag: 2 }); });
 }

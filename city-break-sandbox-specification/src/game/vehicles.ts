@@ -3,6 +3,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { G, phys, rnd, rr, bus, clamp, genRng } from './core';
+import { CG_VEHICLE } from './groups';
 import { fx } from './fx';
 import { audio } from './audio';
 import { boom } from './destruct';
@@ -130,7 +131,7 @@ export const vehicles: any = {
     desc.setTranslation(v.pos.x, v.pos.y, v.pos.z).setRotation({ x: q.x, y: q.y, z: q.z, w: q.w });
     if (type === 'dyn') { desc.setLinearDamping(0.15).setAngularDamping(1.4); if (v.kind === 'tank') desc.enabledRotations(false, true, false); }
     const body = w.createRigidBody(desc);
-    const cd = R.ColliderDesc.cuboid(d.hx, d.hy, d.hz).setDensity(d.dens).setFriction(0.6).setRestitution(0.1);
+    const cd = R.ColliderDesc.cuboid(d.hx, d.hy, d.hz).setDensity(d.dens).setFriction(0.6).setRestitution(0.1).setCollisionGroups(CG_VEHICLE);
     v.collider = w.createCollider(cd, body); v.body = body; v.bodyType = type;
     phys.colliderToVehicle.set(v.collider.handle, v);
   },
@@ -179,21 +180,163 @@ export const vehicles: any = {
         }
         if (!r) continue;
         const v = vehicles.spawn(kind, x, z, { traffic: true, road: r, yaw: 0, district: r.district });
-        v.dir = dir; v.lane = lane; v.t = t; v.speed = 8 + rg() * 6; v.base = v.speed;
+        v.dir = dir; v.lane = lane; v.t = t; v.speed = 9 + rg() * 6; v.base = v.speed;
+        v.aiState = 'CRUISE'; v.fleeT = 0; v.route = null; v.routeIdx = 0; v.goalNode = -1; v.reroutes = 0;
         vehicles.driveTraffic(v, 0);
       }
     };
-    make('car', 34); make('bus', 3); make('truck', 4);
+    make('car', 42); make('bus', 4); make('truck', 5);
+    // Dedicated river-crossing graph commuters (cross the 7 Riverford bridges & reroute when destroyed!)
+    const { northNodes, southNodes } = city.graph;
+    if (northNodes?.length && southNodes?.length) {
+      for (let bi = 0; bi < northNodes.length; bi++) {
+        const na = northNodes[bi], sb = southNodes[(bi + 1) % southNodes.length];
+        if (na < 0 || sb < 0) continue;
+        const n0 = city.graph.nodes[na];
+        const v = vehicles.spawn(bi % 3 === 0 ? 'truck' : 'car', n0.x + 3.2, n0.z, { traffic: true, yaw: 0, district: 'riverford' });
+        v.base = 12 + (bi % 3) * 2; v.speed = v.base;
+        v.aiState = 'CRUISE'; v.fleeT = 0; v.reroutes = 0;
+        v.fromNode = na; v.goalNode = sb;
+        v.route = city.findRoute(na, sb); v.routeIdx = 1;
+        vehicles.apply(v);
+      }
+    }
     vehicles.spawn('heli', -120, -140, { ai: 'patrol', y: 55 });
-    vehicles.spawn('heli', -170, -90, { ai: 'patrol', y: 70 });
+    vehicles.spawn('heli', 0, -560, { ai: 'patrol', y: 95 });
+  },
+  // Recompute path for a graph vehicle (used on destination arrival & when a bridge breaks)
+  rerouteVehicle(v: any, pickNewGoal = false) {
+    const nodes = city.graph.nodes;
+    if (!nodes.length) return false;
+    const start = city.nearestGraphNode(v.pos.x, v.pos.z);
+    if (pickNewGoal || v.goalNode < 0 || v.goalNode === start) {
+      // Alternate north/south bank to keep steady bridge traffic
+      const { northNodes, southNodes } = city.graph;
+      const onNorth = v.pos.z < 410;
+      const pool = (onNorth ? southNodes : northNodes).filter((id: number) => id >= 0);
+      v.goalNode = pool.length ? pool[Math.floor(rnd() * pool.length)] : Math.floor(rnd() * nodes.length);
+    }
+    const path = city.findRoute(start, v.goalNode);
+    if (!path || path.length < 2) {
+      v.route = null;
+      v.aiState = 'STOPPED';
+      v.speed = 0;
+      return false;
+    }
+    v.route = path;
+    v.routeIdx = 1;
+    v.reroutes = (v.reroutes || 0) + 1;
+    if (v.aiState === 'STOPPED') v.aiState = 'CRUISE';
+    return true;
+  },
+  // Compute 2-second time headway gap to nearest vehicle ahead in the same lane/direction (D6)
+  headwayLimit(v: any, fx_: number, fz: number): { targetSpd: number; blocked: boolean } {
+    const base = v.base || 10;
+    const minStop = 6.0;
+    const headwayDist = Math.max(minStop + 2, Math.abs(v.speed) * 2.0 + 3.5);
+    let minD = Infinity;
+    let leadSpd = base;
+    for (let i = 0; i < vehicles.list.length; i++) {
+      const q = vehicles.list[i];
+      if (q === v || q.air) continue;
+      const dx = q.pos.x - v.pos.x, dz = q.pos.z - v.pos.z;
+      const along = dx * fx_ + dz * fz;
+      if (along <= 0.5 || along > headwayDist) continue;
+      const lat = Math.abs(-dx * fz + dz * fx_);
+      if (lat > 3.2) continue;
+      if (along < minD) { minD = along; leadSpd = q.state === 'dead' || q.disabled ? 0 : Math.abs(q.speed || 0); }
+    }
+    if (minD === Infinity) return { targetSpd: base, blocked: false };
+    if (minD <= minStop) return { targetSpd: 0, blocked: true };
+    const frac = clamp((minD - minStop) / Math.max(1, headwayDist - minStop), 0, 1);
+    return { targetSpd: Math.min(base, leadSpd * 0.9 + base * frac * 0.5), blocked: true };
   },
   driveTraffic(v, dt) {
+    const degr = v.stage >= 1 ? 0.55 : 1;
+    // Check recent blast panic -> FLEE state
+    if (G.lastBlast && G.time - G.lastBlast.t < 6 && G.lastBlast.power > 30) {
+      const db = Math.hypot(v.pos.x - G.lastBlast.x, v.pos.z - G.lastBlast.z);
+      if (db < 85) v.fleeT = Math.max(v.fleeT || 0, 4.5);
+    }
+    if (v.fleeT > 0) v.fleeT = Math.max(0, v.fleeT - dt);
+
+    // Graph-routed commuter mode (uses road graph + 7 Riverford bridge edges)
+    if (v.route && v.route.length >= 2) {
+      const nodes = city.graph.nodes;
+      const prevNode = nodes[v.route[Math.max(0, v.routeIdx - 1)]];
+      const nextId = v.route[v.routeIdx];
+      const nextNode = nodes[nextId];
+      if (!nextNode) { vehicles.rerouteVehicle(v, true); return; }
+      // Check if upcoming segment crosses a broken bridge -> instant live reroute!
+      if (prevNode && ((prevNode.z < 370 && nextNode.z > 450) || (prevNode.z > 450 && nextNode.z < 370))) {
+        const br = city.bridges.find((b: any) => Math.abs(b.x - prevNode.x) < 12);
+        if (br && !city.isBridgePassable(br.bridgeId)) {
+          if (!city.inRiver(v.pos.x, v.pos.z)) {
+            vehicles.rerouteVehicle(v, false);
+            return;
+          }
+        }
+      }
+      const dx = nextNode.x - v.pos.x, dz = nextNode.z - v.pos.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist < 4.5) {
+        v.routeIdx++;
+        if (v.routeIdx >= v.route.length) {
+          const oldStart = v.fromNode;
+          v.fromNode = v.goalNode;
+          v.goalNode = oldStart >= 0 ? oldStart : -1;
+          vehicles.rerouteVehicle(v, true);
+        }
+        return;
+      }
+      const fx_ = dx / dist, fz = dz / dist;
+      const hw = vehicles.headwayLimit(v, fx_, fz);
+      let desired = (v.fleeT > 0 ? v.base * 1.55 : v.base) * degr;
+      if (hw.blocked) {
+        desired = Math.min(desired, hw.targetSpd);
+        v.aiState = desired < 0.4 ? 'YIELD' : 'FOLLOW';
+      } else {
+        v.aiState = v.fleeT > 0 ? 'FLEE' : 'CRUISE';
+      }
+      v.speed += (desired - v.speed) * Math.min(1, dt * 4.5);
+      v.pos.x += fx_ * v.speed * dt;
+      v.pos.z += fz * v.speed * dt;
+      v.yaw = Math.atan2(fx_, fz);
+      const onBr = city.onBridge(v.pos.x, v.pos.z);
+      v.pos.y = (onBr ? 1.2 : 0) + v.def.hy + 0.05;
+      return;
+    }
+
+    // Stopped vehicle (e.g. all 7 bridges destroyed and trapped trying to cross)
+    if (!v.road) {
+      v.aiState = 'STOPPED';
+      v.speed = 0;
+      return;
+    }
+
+    // Standard district road patrol w/ 5-state machine & 2-second headway
     const r = v.road;
+    const fx_ = r.axis === 'x' ? v.dir : 0;
+    const fz  = r.axis === 'x' ? 0 : v.dir;
+    if (v.fleeT > 0 && G.lastBlast) {
+      const away = r.axis === 'x' ? (v.pos.x - G.lastBlast.x) : (v.pos.z - G.lastBlast.z);
+      if (away * v.dir < -5) { v.dir = -v.dir; v.lane = -v.lane; }
+    }
+    const hw = vehicles.headwayLimit(v, r.axis === 'x' ? v.dir : 0, r.axis === 'x' ? 0 : v.dir);
+    let desired = (v.fleeT > 0 ? (v.base || 10) * 1.5 : (v.base || 10)) * degr;
+    if (hw.blocked) {
+      desired = Math.min(desired, hw.targetSpd);
+      v.aiState = desired < 0.4 ? 'YIELD' : 'FOLLOW';
+    } else {
+      v.aiState = v.fleeT > 0 ? 'FLEE' : 'CRUISE';
+    }
+    v.speed = dt > 0 ? v.speed + (desired - v.speed) * Math.min(1, dt * 4.5) : desired;
     v.t += v.dir * v.speed * dt;
     if (v.t > r.b - 12 || v.t < r.a + 12) { v.dir = -v.dir; v.lane = -v.lane; v.t = clamp(v.t, r.a + 12, r.b - 12); }
     if (r.axis === 'x') { v.pos.x = v.t; v.pos.z = r.c + v.lane; v.yaw = v.dir > 0 ? Math.PI / 2 : -Math.PI / 2; }
     else { v.pos.z = v.t; v.pos.x = r.c + v.lane; v.yaw = v.dir > 0 ? 0 : Math.PI; }
     v.pos.y = v.def.hy + 0.05;
+    void fx_; void fz;
   },
 
   // ---- damage ----
@@ -276,7 +419,7 @@ export const vehicles: any = {
       const v = vehicles.list[i];
       if (!v) continue;
       v.age += dt;
-      if (v.traffic && v.state === 'active' && !v.disabled && v.bodyType === 'kin' && !v.occupied) { v.speed = (v.base || 10) * (v.stage >= 1 ? 0.5 : 1); vehicles.driveTraffic(v, dt); vehicles.apply(v); }
+      if (v.traffic && v.state === 'active' && !v.disabled && v.bodyType === 'kin' && !v.occupied) { vehicles.driveTraffic(v, dt); vehicles.apply(v); }
       else if (v.ai === 'patrol' && v.state === 'active' && !v.disabled && !v.occupied && v.bodyType === 'kin') {
         v.ang += dt * 0.12; const cx = -150, cz = -150;
         const nx = cx + Math.cos(v.ang + v.id) * 110, nz = cz + Math.sin(v.ang + v.id) * 110;
@@ -313,6 +456,7 @@ export const vehicles: any = {
 bus.on('blast', (b) => {
   for (const v of vehicles.list) {
     if (v.state === 'dead') continue;
+    if (b.ownerId != null && v.id === b.ownerId && !b.allowSelfDamage) continue;
     const dx = v.pos.x - b.x, dy = v.pos.y - b.y, dz = v.pos.z - b.z, d = Math.hypot(dx, dy, dz);
     if (d > b.radius * 1.1) continue;
     const f = Math.pow(Math.max(0, 1 - d / (b.radius * 1.1)), 1.1);
