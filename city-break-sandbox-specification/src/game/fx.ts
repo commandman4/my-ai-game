@@ -1,8 +1,10 @@
 // @ts-nocheck
 import * as THREE from 'three';
 import { G, rnd, clamp, _c1 } from './core';
-import { ui } from './store';
-import { COLORBLIND_DUST } from './config';
+
+const _hsl = { h: 0, s: 0, l: 0 };
+const _fo = new THREE.Vector3();
+const _fq = new THREE.Quaternion();
 
 const VERT = `
 attribute float aSize; attribute vec4 aCol; varying vec4 vC; uniform float uScale;
@@ -46,6 +48,7 @@ class Particles {
     this.size[i] = size;
   }
   update(dt: number) {
+    if (dt <= 0) return;
     let n = 0;
     const { pos, vel, life, maxLife, size, s0, grow, drag, grav, col, a0 } = this;
     for (let i = 0; i < this.max; i++) {
@@ -64,6 +67,12 @@ class Particles {
     this.alive = n;
     const g = this.points.geometry;
     g.attributes.position.needsUpdate = true; g.attributes.aCol.needsUpdate = true; g.attributes.aSize.needsUpdate = true;
+  }
+  clear() {
+    this.life.fill(0); this.size.fill(0); this.alive = 0;
+    for (let i = 3; i < this.col.length; i += 4) this.col[i] = 0;
+    const g = this.points.geometry;
+    g.attributes.aCol.needsUpdate = true; g.attributes.aSize.needsUpdate = true;
   }
 }
 
@@ -113,11 +122,15 @@ export const fx: any = {
   },
   q() { return (G.settings?.particles ?? 1) * (G.quality ?? 1); },
   palette(c: number) {
-    if (G.settings?.cbSafe) { // no-red/no-green option: map warm and green dusts to blue/yellow
-      const col = new THREE.Color(c); const h = {}; col.getHSL(h);
-      if (h.h < 0.45) { col.setHSL(0.13, 0.6, Math.max(0.35, h.l)); } return col;
+    _c1.set(c);
+    if (G.settings?.cbSafe) { // no-red/no-green option: keep neutral grey grey; map green->blue and warm->yellow
+      _c1.getHSL(_hsl);
+      if (_hsl.s > 0.08) {
+        if (_hsl.h >= 0.20 && _hsl.h <= 0.48) _c1.setHSL(0.58, Math.max(0.45, _hsl.s), Math.max(0.35, _hsl.l));
+        else if (_hsl.h < 0.20 || _hsl.h > 0.85) _c1.setHSL(0.13, Math.max(0.55, _hsl.s), Math.max(0.35, _hsl.l));
+      }
     }
-    return new THREE.Color(c);
+    return _c1;
   },
   dust(x, y, z, color, n = 8, size = 4, spread = 4, up = 1.5, life = 2.5) {
     n = Math.ceil(n * fx.q()); if (n < 1) return;
@@ -148,12 +161,13 @@ export const fx: any = {
     }
   },
   fireball(x, y, z, r, n = 40) {
-    n = Math.ceil(n * fx.q());
+    n = Math.ceil(n * fx.q()); if (n < 1) return;
+    const cb = G.settings?.cbSafe;
     for (let i = 0; i < n; i++) {
       const a = rnd() * 6.283, e = (rnd() - 0.2) * 1.5, s = r * (0.6 + rnd() * 1.6);
       const t = rnd();
       fx.glowP.spawn(x, y + 0.5, z, Math.cos(a) * Math.cos(e) * s, Math.sin(e) * s + r * 0.5, Math.sin(a) * Math.cos(e) * s, 0.5 + rnd() * 0.8, r * (0.35 + rnd() * 0.4),
-        1, 0.55 + t * 0.35, 0.1 + t * 0.2, 1, 0.8, 2.2, 0);
+        1, cb ? 0.82 + t * 0.14 : 0.55 + t * 0.35, cb ? 0.18 + t * 0.22 : 0.1 + t * 0.2, 1, 0.8, 2.2, 0);
     }
     fx.smoke(x, y + 1, z, Math.ceil(n * 0.4), r * 0.7, r * 0.4, 4 + r * 0.1, 0.18);
   },
@@ -209,7 +223,10 @@ export const fx: any = {
   addFire(x, y, z, piece = null, src = 'fire') {
     if (fx.fires.some((f) => Math.hypot(f.x - x, f.z - z) < 2.5 && Math.abs(f.y - y) < 4)) return null;
     if (fx.fires.length >= 6) fx.fires.shift();
-    const f = { x, y, z, piece, t: 0, life: 22 + rnd() * 10, spread: 1 + rnd(), src, acc: 0 };
+    const ox = piece ? x - piece.cx : 0;
+    const oy = piece ? y - piece.cy : 0;
+    const oz = piece ? z - piece.cz : 0;
+    const f = { x, y, z, piece, ox, oy, oz, t: 0, life: 22 + rnd() * 10, spread: 1 + rnd(), src, acc: 0 };
     fx.fires.push(f);
     return f;
   },
@@ -217,14 +234,15 @@ export const fx: any = {
   add(effect: any) { fx.effects.push(effect); },
   reset() {
     fx.fires.length = 0; fx.effects.length = 0; fx.trauma = 0; fx.rumble = 0; fx.lightI = 0;
-    fx.dustP.life.fill(0); fx.glowP.life.fill(0);
+    fx.dustP.clear(); fx.glowP.clear();
     fx.rings.forEach((r) => (r.visible = false)); fx.domes.forEach((r) => (r.visible = false));
     fx.bolts.forEach((b) => { b.visible = false; b.userData.life = 0; });
     fx.clearDecals();
   },
   update(dt: number, camera: THREE.PerspectiveCamera, height: number) {
-    fx.t += dt;
     fx.uniforms.uScale.value = (height * 0.5) / Math.tan((camera.fov * Math.PI) / 360);
+    if (dt <= 0) return;
+    fx.t += dt;
     fx.dustP.update(dt); fx.glowP.update(dt);
     // light
     fx.lightI *= Math.exp(-dt * 5);
@@ -245,18 +263,33 @@ export const fx: any = {
       b.userData.life -= dt; b.material.opacity = Math.max(0, b.userData.life / 0.18);
       if (b.userData.life <= 0) b.visible = false;
     }
-    // persistent fires (budget six)
+    // persistent fires (budget six) — follow moving pieces
     for (let i = fx.fires.length - 1; i >= 0; i--) {
       const f = fx.fires[i];
       f.t += dt; f.acc += dt;
-      if (f.piece && f.piece.state === 3) { f.life = Math.min(f.life, f.t + 2); }
+      const pc = f.piece;
+      if (pc) {
+        if (pc.state === 1 && pc.body) {
+          const bt = pc.body.translation(), bq = pc.body.rotation();
+          _fq.set(bq.x, bq.y, bq.z, bq.w);
+          _fo.set(f.ox, f.oy, f.oz).applyQuaternion(_fq);
+          f.x = bt.x + _fo.x; f.y = Math.max(0.2, bt.y + _fo.y); f.z = bt.z + _fo.z;
+        } else if (pc.state === 2 && pc.comp?.body) {
+          const bt = pc.comp.body.translation(), bq = pc.comp.body.rotation();
+          _fq.set(bq.x, bq.y, bq.z, bq.w);
+          _fo.set(pc.lx + f.ox, pc.ly + f.oy, pc.lz + f.oz).applyQuaternion(_fq);
+          f.x = bt.x + _fo.x; f.y = Math.max(0.2, bt.y + _fo.y); f.z = bt.z + _fo.z;
+        } else if (pc.state === 3) {
+          f.life = Math.min(f.life, f.t + 2);
+        }
+      }
       if (f.t > f.life) { fx.fires.splice(i, 1); continue; }
       if (f.acc > 0.06) {
         f.acc = 0;
         fx.fire(f.x, f.y, f.z, 2, 2.4, 4.5, 1.1);
         if (rnd() < 0.5) fx.smoke(f.x, f.y + 2, f.z, 1, 3.5, 6, 5, 0.18);
       }
-      if (fx.hooks.burn && f.piece) fx.hooks.burn(f.piece, dt);
+      if (fx.hooks.burn && pc && pc.state !== 3) fx.hooks.burn(pc, dt);
       f.spread -= dt;
       if (f.spread <= 0) {
         f.spread = 1.5 + rnd() * 2;
@@ -283,4 +316,3 @@ export const fx: any = {
   },
   count() { return fx.dustP.alive + fx.glowP.alive; },
 };
-export { COLORBLIND_DUST };

@@ -5,12 +5,14 @@ import { G, clamp, lerp } from './core';
 import { fx } from './fx';
 
 const LIM = WORLD.bounds + 30;
+const _tmpPt = new THREE.Vector3();
+const _dpos = new THREE.Vector3();
 
 export class GodCamera {
   camera: THREE.PerspectiveCamera;
   target = new THREE.Vector3(-60, 0, -60); goalTarget = new THREE.Vector3(-60, 0, -60);
   dist = 420; goalDist = 420; yaw = 0.75; goalYaw = 0.75; pitch = 0.78; goalPitch = 0.78;
-  yawVel = 0; pitchVel = 0; mode = 'god'; trans = 0; allowYaw = false;
+  yawVel = 0; pitchVel = 0; lastOrbitT = 0; mode = 'god'; trans = 0; allowYaw = false;
   chase = { pos: new THREE.Vector3(), look: new THREE.Vector3(), fov: 55 };
   curPos = new THREE.Vector3(); curLook = new THREE.Vector3(); fov = 50;
   shake = new THREE.Vector3(); dragging = false;
@@ -26,8 +28,15 @@ export class GodCamera {
     else if (exitPos) { this.goalTarget.set(exitPos.x, 0, exitPos.z); this.target.copy(this.goalTarget); this.goalDist = Math.min(this.goalDist, 90); this.dist = Math.max(this.dist, 40); this.goalPitch = Math.max(this.goalPitch, 0.5); }
   }
   orbit(dx: number, dy: number) {
-    this.goalYaw -= dx * 0.0055; this.goalPitch = clamp(this.goalPitch + dy * 0.0042, CAMERA.pitchMin, CAMERA.pitchMax);
-    this.yawVel = -dx * 0.0055 * 60 * 0.6; this.pitchVel = 0;
+    const now = performance.now();
+    const dt = this.lastOrbitT ? clamp((now - this.lastOrbitT) / 1000, 1 / 240, 0.05) : 1 / 60;
+    this.lastOrbitT = now;
+    const stepYaw = -dx * 0.0055;
+    this.goalYaw += stepYaw;
+    this.goalPitch = clamp(this.goalPitch + dy * 0.0042, CAMERA.pitchMin, CAMERA.pitchMax);
+    const instantVel = clamp((stepYaw / dt) * 0.6, -6, 6);
+    this.yawVel = lerp(this.yawVel, instantVel, 0.45);
+    this.pitchVel = 0;
   }
   pan(dx: number, dy: number) {
     const s = this.dist * 0.0017;
@@ -37,7 +46,10 @@ export class GodCamera {
   zoomAt(delta: number, point?: THREE.Vector3) {
     const ratio = Math.exp(delta * 0.0013);
     const nd = clamp(this.goalDist * ratio, CAMERA.minDist, CAMERA.maxDist);
-    if (point) this.goalTarget.lerp(new THREE.Vector3(point.x, 0, point.z), clamp(1 - nd / this.goalDist, -0.5, 0.6));
+    if (point) {
+      _tmpPt.set(clamp(point.x, -LIM, LIM), 0, clamp(point.z, -LIM, LIM));
+      this.goalTarget.lerp(_tmpPt, clamp(1 - nd / this.goalDist, -0.5, 0.6));
+    }
     this.goalDist = nd;
   }
   focus(p: THREE.Vector3, dist?: number) { this.goalTarget.set(p.x, 0, p.z); if (dist) this.goalDist = clamp(dist, CAMERA.minDist, CAMERA.maxDist); }
@@ -63,7 +75,7 @@ export class GodCamera {
   update(dt: number) {
     const d = CAMERA;
     // inertia decays, not free momentum
-    if (!this.dragging) { this.goalYaw += this.yawVel * dt; this.yawVel *= Math.pow(d.inertia, dt * 60); }
+    if (!this.dragging) { this.lastOrbitT = 0; this.goalYaw += this.yawVel * dt; this.yawVel *= Math.pow(d.inertia, dt * 60); }
     this.goalTarget.x = clamp(this.goalTarget.x, -LIM, LIM); this.goalTarget.z = clamp(this.goalTarget.z, -LIM, LIM);
     const k = 1 - Math.exp(-d.damp * dt), ko = 1 - Math.exp(-d.orbitDamp * dt);
     this.target.lerp(this.goalTarget, k);
@@ -75,7 +87,7 @@ export class GodCamera {
       const t = clamp((Math.log(this.dist) - Math.log(d.minDist)) / (Math.log(d.maxDist) - Math.log(d.minDist)), 0, 1);
       dfov = lerp(d.fovNear, d.fovFar, t);
       const cp = Math.cos(this.pitch);
-      dpos = new THREE.Vector3(this.target.x + Math.sin(this.yaw) * cp * this.dist, Math.max(2, Math.sin(this.pitch) * this.dist), this.target.z + Math.cos(this.yaw) * cp * this.dist);
+      dpos = _dpos.set(this.target.x + Math.sin(this.yaw) * cp * this.dist, Math.max(2, Math.sin(this.pitch) * this.dist), this.target.z + Math.cos(this.yaw) * cp * this.dist);
       dlook = this.target;
     } else { dpos = this.chase.pos; dlook = this.chase.look; dfov = this.chase.fov; }
     const kk = this.mode === 'god' && this.trans <= 0 ? 1 : 1 - Math.exp(-(this.mode === 'god' ? 3.5 : 5) * dt);

@@ -54,15 +54,37 @@ export function load(): Persist {
 }
 
 export const persist: Persist = load();
-let saveTimer = 0;
-export function savePersist(now = false) {
-  const go = () => {
-    try { localStorage.setItem(KEY, JSON.stringify(persist)); } catch { /* ignore */ }
-  };
-  if (now) return go();
-  clearTimeout(saveTimer);
-  saveTimer = window.setTimeout(go, 600);
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let saveDirty = false;
+
+function flushPersistNow() {
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  saveDirty = false;
+  try { localStorage.setItem(KEY, JSON.stringify(persist)); } catch { /* ignore */ }
 }
+
+// Trailing throttle: avoids debounce starvation when stats tick faster than the save interval.
+export function savePersist(now = false) {
+  saveDirty = true;
+  if (now) return flushPersistNow();
+  if (saveTimer !== null) return;
+  saveTimer = setTimeout(flushPersistNow, 600);
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && saveDirty) flushPersistNow();
+  });
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pagehide', () => {
+    if (saveDirty) flushPersistNow();
+  });
+}
+
 export function wipe() {
   Object.assign(persist, fresh());
   savePersist(true);
@@ -74,24 +96,24 @@ export interface Toast { id: number; name: string; line: string }
 
 export const ui = createStore({
   screen: 'title' as string, // title | none | pause | settings | achievements | stats | reset
+  prevScreen: 'title' as string,
   tool: null as string | null,
   power: 1,
-  damage: 0,
+  damage: persist.stats.damage,
   sessionDamage: 0,
+  sessionBuildings: 0,
+  sessionVehicles: 0,
   stats: { ...persist.stats },
   posts: [] as Post[],
   toasts: [] as Toast[],
   settings: { ...persist.settings },
   achievements: { ...persist.achievements },
-  timeScale: 1,
   slowmo: false,
   c4: 0,
   vehicle: null as null | { kind: string; hp: number; stage: number; ammo: string; hint: string; thermal: boolean },
   perf: { fps: 60, ms: 16, bodies: 0, active: 0, calls: 0, tris: 0, tier: 'high', physMs: 0, mem: 0, particles: 0 },
   showDebug: false,
-  hover: '',
   ready: false,
   loadMsg: 'Loading physics…',
-  flash: 0,
-  cursor: { x: 0, y: 0, show: false },
+  bootError: '',
 });

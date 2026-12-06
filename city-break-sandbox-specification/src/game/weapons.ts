@@ -6,10 +6,9 @@ import { TOOL_BY_ID } from './config';
 import { fx } from './fx';
 import { audio } from './audio';
 import { boom, blast, sliceAt, ignite, damagePiece, dynamicInRadius } from './destruct';
-import { queryStanding, W, cullPiece, setRaw } from './pieces';
-import { addStat, unlock } from './stats';
+import { queryStanding, cullPiece, setRaw } from './pieces';
+import { addStat } from './stats';
 import { ui } from './store';
-import { city } from './city';
 import { vehicles } from './vehicles';
 
 const boxGeo = new THREE.BoxGeometry(1, 1, 1);
@@ -20,7 +19,18 @@ const matLed = new THREE.MeshBasicMaterial({ color: 0xff3030 });
 const matBeam = new THREE.MeshBasicMaterial({ color: 0xff3a2a, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false });
 const matSteel = new THREE.MeshStandardMaterial({ color: 0xaab4c0, roughness: 0.3, metalness: 0.8 });
 const matBlack = new THREE.MeshBasicMaterial({ color: 0x000000 });
+const matMeteor = new THREE.MeshStandardMaterial({ color: 0x3a2a22, emissive: 0xff5a10, emissiveIntensity: 1.6, flatShading: true });
+const matBhRing = new THREE.MeshBasicMaterial({ color: 0xff8a30, transparent: true, opacity: 0.8, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
+const matBladeRing = new THREE.MeshBasicMaterial({ color: 0xffe0a0, side: THREE.DoubleSide, transparent: true, opacity: 0.6 });
 const cylGeo = new THREE.CylinderGeometry(1, 1, 1, 24);
+const meteorGeo = new THREE.IcosahedronGeometry(1, 1);
+const bhCoreGeo = new THREE.SphereGeometry(1, 20, 14);
+const bhRingGeo = new THREE.RingGeometry(1.4, 3.2, 48);
+const bladeRingGeo = new THREE.RingGeometry(0.2, 1, 24);
+const _upY = new THREE.Vector3(0, 1, 0);
+const _off = new THREE.Vector3();
+const _cq = new THREE.Quaternion();
+const _laserHit = new Set<any>();
 
 export const weapons: any = {
   charges: [] as any[], projectiles: [] as any[], entities: [] as any[], laser: null as any,
@@ -46,7 +56,11 @@ export const weapons: any = {
     m.castShadow = true;
     const led = new THREE.Mesh(boxGeo, matLed); led.scale.set(0.2, 0.2, 0.2); led.position.set(0.25, 0.55, 0.2); m.add(led);
     weapons.scene.add(m);
-    weapons.charges.push({ kind, mesh: m, led, radius, power, t: 0, fuse: -1, x: m.position.x, y: m.position.y, z: m.position.z, piece: hit.piece });
+    const pc = hit.piece || null;
+    const ox = pc ? m.position.x - pc.cx : 0;
+    const oy = pc ? m.position.y - pc.cy : 0;
+    const oz = pc ? m.position.z - pc.cz : 0;
+    weapons.charges.push({ kind, mesh: m, led, radius, power, t: 0, fuse: -1, x: m.position.x, y: m.position.y, z: m.position.z, piece: pc, ox, oy, oz });
     ui.set({ c4: weapons.charges.filter((c) => c.kind !== 'mine').length });
     audio.beep(520, 0.05);
   },
@@ -56,7 +70,7 @@ export const weapons: any = {
   detonateAll() {
     const list = weapons.charges.filter((c) => c.kind !== 'mine' && c.fuse < 0);
     list.forEach((c, i) => { c.fuse = i * 0.06; });
-    if (list.length) { addStat('weapons', 0); audio.beep(300, 0.12); }
+    if (list.length) audio.beep(300, 0.12);
   },
   explodeCharge(c) {
     const i = weapons.charges.indexOf(c); if (i < 0) return;
@@ -81,12 +95,11 @@ export const weapons: any = {
     audio.whoosh(1.5, 500, 0.45);
     weapons.projectiles.push({ kind: 'missile', mesh: m, pos: new THREE.Vector3(t.x, t.y + 260, t.z), target: t.clone(), speed: 170, r, power: p, src: 'missile', trail: 'smoke' });
   },
-  fire_nuke(h, r, power, pw) {
+  fire_nuke(h, r, _power, pw) {
     const t = h.point.clone();
-    const e = { t: 0, x: t.x, y: t.y, z: t.z, r, p: pw, stage: 0, update(dt) { return weapons.nukeUpdate(e, dt); }, head: 0 };
+    const e = { t: 0, pAcc: 0, x: t.x, y: t.y, z: t.z, r, p: pw, stage: 0, update(dt) { return weapons.nukeUpdate(e, dt); }, head: 0 };
     fx.screenFlash(1); fx.flash(t.x, t.y + 5, t.z, 400000, 0xfff4d0); fx.dome(t.x, t.y, t.z, r * 0.5, 0.9, 0xffffff);
     fx.shake(0.25); audio.duck(8, 1500);
-    G.nuke = true;
     fx.add(e);
     bus.emit('nuke', { x: t.x, z: t.z });
     // stage 1: the light has already arrived; weak early heat wave (steel survives, glass does not)
@@ -106,10 +119,12 @@ export const weapons: any = {
       fx.screenFlash(0.6);
       G.lastBlast = { x, y, z, power: 950 * pw, t: G.time };
     }
-    // mushroom cloud: stem climbs, cap blooms
+    // mushroom cloud: stem climbs, cap blooms (dt-paced so high-Hz / slow-mo won't flood the ring buffer)
     const H = r * 1.5, tt = e.t;
     e.head = H * (1 - Math.exp(-tt / 3.2));
-    if (tt < 12) {
+    e.pAcc += dt;
+    if (tt < 12 && e.pAcc >= 1 / 30) {
+      e.pAcc = Math.min(e.pAcc - 1 / 30, 1 / 30);
       const n = Math.ceil(10 * fx.q());
       for (let i = 0; i < n; i++) {
         const hh = rnd() * e.head, a = rnd() * 6.283, w = r * (0.05 + 0.04 * rnd()) * (1 + (1 - hh / H) * 1.2);
@@ -126,17 +141,17 @@ export const weapons: any = {
     if (tt < 5) fx.rumbleAdd(0.6);
     return tt < 12;
   },
-  fire_meteor(h, r, pwr) {
-    const t = h.point; const p = pwr / 480;
+  fire_meteor(h, r, pwr, pw = 1) {
+    const t = h.point;
     const dir = new THREE.Vector3(0.35, -1, 0.2).normalize();
     const start = t.clone().addScaledVector(dir, -320);
-    const m = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 1), new THREE.MeshStandardMaterial({ color: 0x3a2a22, emissive: 0xff5a10, emissiveIntensity: 1.6, flatShading: true }));
-    m.scale.setScalar(3.5 + p * 2); weapons.scene.add(m);
+    const m = new THREE.Mesh(meteorGeo, matMeteor);
+    m.scale.setScalar(3.5 + pw * 2); weapons.scene.add(m);
     audio.whoosh(3.2, 300, 0.6);
-    weapons.projectiles.push({ kind: 'meteor', mesh: m, pos: start, dir, speed: 135, target: t.clone(), r, p, src: 'meteor', trail: 'fire', pen: 0 });
+    weapons.projectiles.push({ kind: 'meteor', mesh: m, pos: start, dir, speed: 135, target: t.clone(), r, power: pwr, p: pw, src: 'meteor', trail: 'fire', pen: 0 });
     bus.emit('meteor', { x: t.x, z: t.z });
   },
-  fire_laser(h, r, pwr) { const p = pwr / 40; weapons.laser = { x: h.point.x, z: h.point.z, p, r, acc: 0, started: G.time }; weapons.laserMesh(); },
+  fire_laser(h, r, _pwr, pw = 1) { weapons.laser = { x: h.point.x, z: h.point.z, p: pw, r, acc: 0, started: G.time }; weapons.laserMesh(); },
   laserMesh() {
     if (weapons.laserObj) return;
     const m = new THREE.Mesh(cylGeo, matBeam); m.scale.set(0.8, 400, 0.8); m.frustumCulled = false; weapons.scene.add(m); weapons.laserObj = m;
@@ -144,13 +159,13 @@ export const weapons: any = {
   laserMove(point) { if (weapons.laser) { weapons.laser.x = point.x; weapons.laser.z = point.z; } },
   laserEnd() { weapons.laser = null; if (weapons.laserObj) { weapons.scene.remove(weapons.laserObj); weapons.laserObj = null; } },
   // ---- exotic ----
-  fire_blackhole(h, r, p) {
+  fire_blackhole(h, r, _pwr, pw = 1) {
     const t = h.point;
     const g = new THREE.Group();
-    const core = new THREE.Mesh(new THREE.SphereGeometry(1, 20, 14), matBlack);
-    const ring = new THREE.Mesh(new THREE.RingGeometry(1.4, 3.2, 48), new THREE.MeshBasicMaterial({ color: 0xff8a30, transparent: true, opacity: 0.8, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false }));
-    ring.rotation.x = -1.2; g.add(core, ring); g.position.set(t.x, t.y + 14 * p, t.z); weapons.scene.add(g);
-    weapons.entities.push({ kind: 'bh', g, core, ring, x: t.x, y: t.y + 14 * p, z: t.z, r, p, t: 0, life: 8 });
+    const core = new THREE.Mesh(bhCoreGeo, matBlack);
+    const ring = new THREE.Mesh(bhRingGeo, matBhRing);
+    ring.rotation.x = -1.2; g.add(core, ring); g.position.set(t.x, t.y + 14 * pw, t.z); weapons.scene.add(g);
+    weapons.entities.push({ kind: 'bh', g, core, ring, x: t.x, y: t.y + 14 * pw, z: t.z, r, p: pw, t: 0, pAcc: 0, life: 8 });
     audio.whoosh(8, 120, 0.5);
   },
   fire_emp(h, r) {
@@ -162,7 +177,7 @@ export const weapons: any = {
     const v = vehicles.emp(t.x, t.z, r);
     bus.emit('emp', { n, v, x: t.x, z: t.z });
   },
-  fire_blade(h, r, p) {
+  fire_blade(h, r, _pwr, pw = 1) {
     const t = h.point, f = G.focus || new THREE.Vector3();
     const side = Math.abs(t.x - f.x) > Math.abs(t.z - f.z) ? 'x' : 'z';
     const sgn = side === 'x' ? Math.sign(t.x - f.x) || 1 : Math.sign(t.z - f.z) || 1;
@@ -170,14 +185,14 @@ export const weapons: any = {
     const y = clamp(t.y, 1.5, 120);
     const start = t.clone().addScaledVector(dir, -50); start.y = y;
     const m = new THREE.Mesh(cylGeo, matSteel); m.scale.set(r * 0.55, 0.3, r * 0.55); m.castShadow = true; weapons.scene.add(m);
-    const ring = new THREE.Mesh(new THREE.RingGeometry(0.2, 1, 24), new THREE.MeshBasicMaterial({ color: 0xffe0a0, side: THREE.DoubleSide, transparent: true, opacity: 0.6 }));
-    ring.rotation.x = -Math.PI / 2; ring.scale.setScalar(r * 0.6); m.add(ring);
+    const ring = new THREE.Mesh(bladeRingGeo, matBladeRing);
+    // Relative to parent `m` (already scaled by r * 0.55 in X/Z) so world radius matches blade radius (~1.12x)
+    ring.rotation.x = -Math.PI / 2; ring.scale.setScalar(1.12); m.add(ring);
     audio.whoosh(4, 900, 0.4);
-    weapons.entities.push({ kind: 'blade', mesh: m, pos: start, dir, t: 0, y, r: r * 0.55, life: 100 / 38, p });
+    weapons.entities.push({ kind: 'blade', mesh: m, pos: start, dir, t: 0, y, r: r * 0.55, life: 100 / 38, p: pw });
   },
-  fire_tesla(h, r, pwr) {
-    const p = pwr / 60;
-    weapons.lightning(h.point.x, h.point.y, h.point.z, r, 'tesla', 10 + Math.round(p * 4), 18 + p * 6);
+  fire_tesla(h, r, _pwr, pw = 1) {
+    weapons.lightning(h.point.x, h.point.y, h.point.z, r, 'tesla', 10 + Math.round(pw * 4), 18 + pw * 6);
   },
   lightning(x, y, z, radius, src, hops = 8, jump = 18) {
     // chain between conductive things, starting at the strike point
@@ -208,9 +223,9 @@ export const weapons: any = {
       blast(best.x, best.y, best.z, 3.5, 40, { src, impulse: 0.4 });
       if (pc.electronic) { pc.emp = true; setRaw(pc, 0.06, 0.06, 0.07); }
       fx.sparks(best.x, best.y, best.z, 6, 10, 0xcfe0ff);
-      ignite(best.x, best.y, best.z, 'lightning', 1);
+      ignite(best.x, best.y, best.z, src, 1);
     }
-    ignite(x, y, z, 'lightning', 1);
+    ignite(x, y, z, src, 1);
     bus.emit('lightning', { x, z, n });
   },
   // ---- per-frame ----
@@ -218,10 +233,32 @@ export const weapons: any = {
     for (let i = weapons.charges.length - 1; i >= 0; i--) {
       const c = weapons.charges[i];
       c.t += dt;
+      // Keep stuck charges attached to moving/falling pieces instead of floating in mid-air
+      const pc = c.piece;
+      if (pc) {
+        if (pc.state === 1 && pc.body) {
+          const bt = pc.body.translation(), bq = pc.body.rotation();
+          _cq.set(bq.x, bq.y, bq.z, bq.w);
+          _off.set(c.ox, c.oy, c.oz).applyQuaternion(_cq);
+          c.x = bt.x + _off.x; c.y = bt.y + _off.y; c.z = bt.z + _off.z;
+          c.mesh.position.set(c.x, c.y, c.z);
+        } else if (pc.state === 2 && pc.comp?.body) {
+          const bt = pc.comp.body.translation(), bq = pc.comp.body.rotation();
+          _cq.set(bq.x, bq.y, bq.z, bq.w);
+          _off.set(pc.lx + c.ox, pc.ly + c.oy, pc.lz + c.oz).applyQuaternion(_cq);
+          c.x = bt.x + _off.x; c.y = bt.y + _off.y; c.z = bt.z + _off.z;
+          c.mesh.position.set(c.x, c.y, c.z);
+        } else if (pc.state === 3) {
+          weapons.scene.remove(c.mesh);
+          weapons.charges.splice(i, 1);
+          ui.set({ c4: weapons.charges.filter((q) => q.kind !== 'mine').length });
+          continue;
+        }
+      }
       c.led.visible = Math.floor(c.t * (c.fuse >= 0 ? 12 : 1.6)) % 2 === 0;
       if (c.fuse >= 0) { c.fuse -= dt; if (c.fuse <= 0) { weapons.explodeCharge(c); continue; } }
-      if (c.kind === 'mine' && vehicles.anyNear(c.x, c.z, 3.2)) { c.fuse = 0; weapons.explodeCharge(c); }
-      else if (c.kind === 'mine' && c.t > 0.5 && G.time - G.lastBlast.t < 0.2 && Math.hypot(G.lastBlast.x - c.x, G.lastBlast.z - c.z) < 14) { c.fuse = 0.08; }
+      if (c.kind === 'mine' && vehicles.anyNear(c.x, c.y, c.z, 3.2)) { c.fuse = 0; weapons.explodeCharge(c); }
+      else if (c.kind === 'mine' && c.t > 0.5 && G.time - G.lastBlast.t < 0.2 && Math.hypot(G.lastBlast.x - c.x, G.lastBlast.y - c.y, G.lastBlast.z - c.z) < 14) { c.fuse = 0.08; }
     }
     // charges set off by nearby blasts: chain reactions
     // (handled in the 'blast' bus listener below)
@@ -229,17 +266,24 @@ export const weapons: any = {
       const pr = weapons.projectiles[i];
       const step = pr.speed * dt;
       let dir = pr.dir;
-      if (!dir) { dir = pr.target.clone().sub(pr.pos); const d = dir.length(); dir.normalize(); if (d <= step) { weapons.impact(pr, pr.target); weapons.projectiles.splice(i, 1); continue; } }
+      if (!dir) {
+        dir = pr.target.clone().sub(pr.pos);
+        const d = dir.length();
+        if (d <= step || d < 1e-4) { weapons.impact(pr, pr.target); weapons.projectiles.splice(i, 1); continue; }
+        dir.divideScalar(d);
+        const hit = raycast(pr.pos, dir, step + 0.5);
+        if (hit && hit.t < d) { weapons.impact(pr, hit.point); weapons.projectiles.splice(i, 1); continue; }
+      }
       if (pr.kind === 'meteor') {
         const hit = raycast(pr.pos, dir, step + 4);
         if (hit && hit.piece && pr.pen < 3) {
-          pr.pen++; boom(hit.point.x, hit.point.y, hit.point.z, pr.r * 0.5, pr.p * 480 * 0.7, { src: 'meteor', vertical: true, impulse: 0.8, quiet: pr.pen > 1 });
+          pr.pen++; boom(hit.point.x, hit.point.y, hit.point.z, pr.r * 0.5, (pr.power ?? pr.p * 480) * 0.7, { src: 'meteor', vertical: true, impulse: 0.8, quiet: pr.pen > 1 });
           pr.speed *= 0.8; fx.shake(0.3);
         } else if (pr.pos.y <= 1.5 || (hit && !hit.piece)) { weapons.impact(pr, hit ? hit.point : pr.pos); weapons.projectiles.splice(i, 1); continue; }
       }
       pr.pos.addScaledVector(dir, step);
       pr.mesh.position.copy(pr.pos);
-      pr.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().negate().multiplyScalar(-1));
+      pr.mesh.quaternion.setFromUnitVectors(_upY, dir);
       if (pr.trail === 'smoke') { fx.smoke(pr.pos.x, pr.pos.y, pr.pos.z, 1, 1.4, 0.5, 1.6, 0.6); fx.fire(pr.pos.x, pr.pos.y, pr.pos.z, 1, 1.2, 0, 0.25); }
       else { fx.fire(pr.pos.x, pr.pos.y, pr.pos.z, 4, 5, 2, 1); fx.smoke(pr.pos.x, pr.pos.y, pr.pos.z, 2, 6, 3, 3, 0.3); }
     }
@@ -252,7 +296,7 @@ export const weapons: any = {
   impact(pr, pt) {
     weapons.scene.remove(pr.mesh);
     if (pr.kind === 'meteor') {
-      boom(pt.x, Math.max(pt.y, 0.5), pt.z, pr.r, 480 * pr.p, { src: 'meteor', vertical: true, fire: 0.9 });
+      boom(pt.x, Math.max(pt.y, 0.5), pt.z, pr.r, pr.power ?? 480 * pr.p, { src: 'meteor', vertical: true, fire: 0.9 });
       fx.ring(pt.x, 0, pt.z, pr.r * 2.2, 1.6, 0xffc080, 0.8);
       if (fx.hooks.crater) fx.hooks.crater(pt.x, pt.z, pr.r * 0.55, 3.5);
       fx.shake(0.8); fx.rumbleAdd(0.8);
@@ -263,10 +307,15 @@ export const weapons: any = {
     const k = Math.min(1, e.t / 1.2) * (e.t > e.life - 0.5 ? Math.max(0, (e.life - e.t) / 0.5) : 1);
     e.core.scale.setScalar(Math.max(0.1, 4 * e.p * k + 1)); e.ring.scale.setScalar(Math.max(0.1, 3 * e.p * k + 1));
     e.ring.rotation.z += dt * 3;
-    // swirl particles
-    for (let i = 0; i < 4; i++) {
-      const a = rnd() * 6.283, d = e.r * (0.2 + rnd() * 0.6);
-      fx.glowP.spawn(e.x + Math.cos(a) * d, e.y + rr(-6, 6), e.z + Math.sin(a) * d, -Math.cos(a) * d * 1.2 - Math.sin(a) * d * 0.6, 0, -Math.sin(a) * d * 1.2 + Math.cos(a) * d * 0.6, 0.8, 1.6, 1, 0.5, 0.15, 0.7, -0.5, 0, 0);
+    // swirl particles (dt-paced & scaled by fx.q())
+    e.pAcc = (e.pAcc || 0) + dt;
+    if (e.pAcc >= 1 / 60) {
+      e.pAcc = Math.min(e.pAcc - 1 / 60, 1 / 30);
+      const count = Math.ceil(4 * fx.q());
+      for (let i = 0; i < count; i++) {
+        const a = rnd() * 6.283, d = e.r * (0.2 + rnd() * 0.6);
+        fx.glowP.spawn(e.x + Math.cos(a) * d, e.y + rr(-6, 6), e.z + Math.sin(a) * d, -Math.cos(a) * d * 1.2 - Math.sin(a) * d * 0.6, 0, -Math.sin(a) * d * 1.2 + Math.cos(a) * d * 0.6, 0.8, 1.6, 1, 0.5, 0.15, 0.7, -0.5, 0, 0);
+      }
     }
     fx.rumbleAdd(0.4);
     // standing pieces are torn off by increasing tidal force; the near ones go whole
@@ -309,12 +358,18 @@ export const weapons: any = {
     fx.sparks(L.x, 1, L.z, 2, 14, 0xffd070);
     fx.rumbleAdd(0.15); fx.flash(L.x, 3, L.z, 2500, 0xff6040);
     const rad = 3.2 * L.p;
+    _laserHit.clear();
     for (let y = 1; y < 90; y += 4.5) {
-      queryStanding(L.x, y, L.z, rad + 1, (pc, d) => { if (d < rad) damagePiece(pc, 360 * dt * (1 - d / (rad * 1.3)), 'laser', L.x, y, L.z, 0.1); });
+      queryStanding(L.x, y, L.z, rad + 1, (pc, d) => {
+        if (d < rad && !_laserHit.has(pc)) {
+          _laserHit.add(pc);
+          damagePiece(pc, 360 * dt * (1 - d / (rad * 1.3)), 'laser', L.x, y, L.z, 0.1);
+        }
+      });
     }
     L.acc += dt;
-    if (L.acc > 0.25) { L.acc = 0; if (fx.hooks.crater && rnd() < 0.2) fx.decal(L.x, L.z, 2.2); ignite(L.x, 1, L.z, 'laser'); }
-    audio.rumbleHint?.(0.3);
+    if (L.acc > 0.25) { L.acc = 0; if (rnd() < 0.2) fx.decal(L.x, L.z, 2.2); ignite(L.x, 1, L.z, 'laser'); }
+    audio.rumbleHint(0.35);
     vehicles.laserHit(L.x, L.z, rad + 1, dt);
     if (dur > 25) weapons.laserEnd();
   },
@@ -338,4 +393,3 @@ bus.on('blast', (b) => {
     if (d < b.radius * 0.8 && c.kind !== 'mine') c.fuse = 0.08 + d * 0.01;
   }
 });
-export { unlock, city, W };

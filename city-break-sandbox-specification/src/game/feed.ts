@@ -2,6 +2,9 @@
 // Simulated social feed. Event queue, never a timer. Max 3 posts/s, 40 visible, >6 pending collapses to one summary.
 import { bus, rnd } from './core';
 import { ui } from './store';
+import { DISTRICTS } from './config';
+
+const DISTRICT_LABEL = Object.fromEntries(DISTRICTS.map((d) => [d.id, d.name]));
 
 const pick = (a: any[]) => a[Math.floor(rnd() * a.length)];
 const HANDLES = ['@kestrel_dan', '@marlowmaps', '@portmeridian_now', '@sunnyside_pam', '@noodle_clerk', '@harbourhawk', '@tomwhatsit', '@lowtide_lou', '@jessa.on.the.8', '@dispatchbot', '@grumpyferry', '@m_okafor', '@bridgewatcher', '@quietstreet', '@vivian_vlogs', '@sixthfloorsteve'];
@@ -57,7 +60,7 @@ const T: Record<string, any> = {
 const TYPOS = [['the', 'teh'], ['building', 'buliding'], ['explosion', 'explostion'], ['definitely', 'definately']];
 let pid = 1;
 const queue: any[] = [];
-let lastEmit = -9, tokens = 3, tAcc = 0;
+let tokens = 3, wired = false;
 let districtName = 'the city';
 const VNAME: any = { car: 'car', bus: 'bus', truck: 'lorry', tank: 'tank', heli: 'helicopter', plane: 'plane', saucer: 'saucer', gunship: 'gunship' };
 
@@ -86,11 +89,19 @@ export const feed = {
   },
   // called every frame: events are consumed on the frame they resolve
   update(dt: number) {
-    tAcc += dt; tokens = Math.min(3, tokens + dt * 3);
+    if (dt <= 0) return;
+    tokens = Math.min(3, tokens + dt * 3);
     if (!queue.length) return;
     if (queue.length > 6) {
+      if (tokens < 1) {
+        const d = queue[queue.length - 1].district || districtName;
+        queue.length = 0;
+        queue.push({ type: 'summary', district: d, mag: 4, t: performance.now() });
+        return;
+      }
       const d = queue[queue.length - 1].district || districtName;
       queue.length = 0;
+      tokens -= 1;
       emit(compose({ type: 'summary', district: d, mag: 4 }));
       return;
     }
@@ -104,15 +115,15 @@ export const feed = {
     if (queue.length > 3) queue.length = 3;
   },
   setDistrict(n: string) { districtName = n; },
-  clear() { queue.length = 0; ui.set({ posts: [] }); },
+  clear() { queue.length = 0; tokens = 3; ui.set({ posts: [] }); },
 };
 function emit(p: any) {
   const posts = [...ui.get().posts, { id: pid++, ...p, t: Date.now() }].slice(-40);
   ui.set({ posts });
-  lastEmit = tAcc;
 }
-void lastEmit;
 export function wireFeed(getDistrict: (x: number, z: number) => string) {
+  if (wired) return;
+  wired = true;
   const D = (e: any) => (e && e.x !== undefined ? getDistrict(e.x, e.z) : undefined);
   bus.on('building_down', (e) => feed.push('building_down', { name: e.b.name, district: getDistrict(e.b.cx, e.b.cz), mag: 3 + Math.min(4, e.b.pieces.length / 80) }));
   bus.on('blast', (e) => { if (e.src === 'nuke') return; feed.push(e.src === 'volcano' ? 'volcano' : 'blast', { district: D(e), mag: Math.min(4, e.power / 80) }); });
@@ -124,6 +135,6 @@ export function wireFeed(getDistrict: (x: number, z: number) => string) {
   bus.on('hijack', (e) => feed.push('hijack', { v: e.v.kind, district: getDistrict(e.v.pos.x, e.v.pos.z), mag: 1.6 }));
   bus.on('emp', (e) => feed.push('emp', { district: D(e), mag: 3 }));
   bus.on('prop', (e) => { if (e.kind !== 'tree') feed.push('prop', { district: D(e), mag: 1.3 }); });
-  bus.on('flattened', (e) => feed.push('building_down', { name: 'the last building', district: e.district, mag: 7 }));
+  bus.on('flattened', (e) => feed.push('building_down', { name: 'the last building', district: DISTRICT_LABEL[e.district] || e.district, mag: 7 }));
   bus.on('peds', (e) => { if (rnd() < 0.35) feed.push('grief', { district: D(e), mag: 2 }); });
 }

@@ -4,22 +4,54 @@ import { bus } from './core';
 
 export const session = { damage: 0, buildings: 0, vehicles: 0, weapons: 0 };
 let uiDirty = false;
+let playTimeSinceSave = 0;
+let lastDisplayedPlaySec = Math.floor(persist.stats.playTime || 0);
+
+export function resetSession() {
+  session.damage = 0;
+  session.buildings = 0;
+  session.vehicles = 0;
+  session.weapons = 0;
+  ui.set({ sessionDamage: 0, sessionBuildings: 0, sessionVehicles: 0 });
+}
 
 export function addStat(k: string, n = 1) {
+  if (n === 0) return;
   persist.stats[k] = (persist.stats[k] || 0) + n;
+  if (k === 'buildings' || k === 'vehicles' || k === 'weapons') session[k] += n;
   uiDirty = true;
   checkNumeric();
 }
 export function addDamage(v: number) {
+  if (!v) return;
   persist.stats.damage += v;
   session.damage += v;
   uiDirty = true;
 }
-export function flushStats(dt: number) {
-  persist.stats.playTime += dt;
-  if (uiDirty || true) {
-    ui.set({ stats: { ...persist.stats }, damage: persist.stats.damage, sessionDamage: session.damage });
+export function flushStats(dt: number, playing = true) {
+  if (playing) {
+    persist.stats.playTime += dt;
+    playTimeSinceSave += dt;
+  }
+  const sec = Math.floor(persist.stats.playTime);
+  const timeChanged = playing && sec !== lastDisplayedPlaySec && ui.get().screen === 'stats';
+  if (uiDirty || timeChanged) {
+    lastDisplayedPlaySec = sec;
+    ui.set({
+      stats: { ...persist.stats },
+      damage: persist.stats.damage,
+      sessionDamage: session.damage,
+      sessionBuildings: session.buildings,
+      sessionVehicles: session.vehicles,
+    });
+    const shouldSave = uiDirty;
     uiDirty = false;
+    if (shouldSave) {
+      playTimeSinceSave = 0;
+      savePersist();
+    }
+  } else if (playTimeSinceSave >= 5) {
+    playTimeSinceSave = 0;
     savePersist();
   }
   checkNumeric();

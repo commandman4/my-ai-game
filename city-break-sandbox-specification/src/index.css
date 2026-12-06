@@ -19,10 +19,14 @@ canvas#game { position: fixed; inset: 0; width: 100vw; height: 100vh; display: b
 @keyframes toastin { from { opacity: 0; transform: translateY(-14px) scale(.96); } to { opacity: 1; transform: none; } }
 .toast { animation: toastin 0.25s ease-out; }
 .tool-btn { width: 42px; height: 42px; display: grid; place-items: center; border-radius: 8px; border: 1px solid rgba(255,255,255,.12); background: rgba(255,255,255,.05); color: #cfd8e3; cursor: pointer; transition: background .12s, transform .08s; }
-.tool-btn:hover, .tool-btn:focus-visible { background: rgba(255, 140, 60, .28); outline: none; color: #fff; }
+.tool-btn:hover { background: rgba(255, 140, 60, .28); color: #fff; }
+.tool-btn:focus-visible { background: rgba(255, 140, 60, .28); color: #fff; outline: 2px solid #ffb27d; outline-offset: 2px; }
 .tool-btn.on { background: #ff7a3d; color: #1a0f08; border-color: #ffb27d; box-shadow: 0 0 14px rgba(255,122,61,.6); }
 .hud-btn { padding: 7px 11px; border-radius: 8px; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; border: 1px solid rgba(255,255,255,.18); background: rgba(10,14,20,.7); color: #e8eef5; cursor: pointer; }
-.hud-btn:hover, .hud-btn:focus-visible { background: rgba(255,140,60,.35); outline: none; }
+.hud-btn:hover { background: rgba(255,140,60,.35); }
+.hud-btn:focus-visible { background: rgba(255,140,60,.35); outline: 2px solid #ffb27d; outline-offset: 2px; }
 .hud-btn.on { background: #ff7a3d; color: #1a0f08; }
+.reduce .toast { animation: none; }
 input[type=range] { accent-color: #ff7a3d; }
+input[type=range]:focus-visible, input[type=checkbox]:focus-visible, select:focus-visible { outline: 2px solid #ffb27d; outline-offset: 2px; }
 @media (max-width: 640px) { .tool-btn { width: 36px; height: 36px; } }

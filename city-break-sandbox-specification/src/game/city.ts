@@ -25,7 +25,9 @@ export const city: any = {
 };
 
 const WAT = WORLD.water;
-const inWater = (x, z) => x > WAT.x0 && z < WAT.z1;
+const inWater = (x: number, z: number) => x > WAT.x0 && z < WAT.z1;
+const inBounds = (x: number, z: number, pad = 1) => Math.abs(x) <= WORLD.bounds - pad && Math.abs(z) <= WORLD.bounds - pad;
+city.inWater = inWater;
 
 function groundColor(x: number, z: number, out: THREE.Color) {
   const d = city.districtAt(x, z), cfg = CFG[d.id];
@@ -78,25 +80,43 @@ function buildGround(scene: THREE.Scene) {
   wm.receiveShadow = true; scene.add(wm); city.water = wm;
 }
 
-// crater: lower vertices, raise a rim, darken. Only large weapons call this.
+// crater: lower vertices, raise a rim, darken. Only updates normals inside the affected patch.
 city.crater = (x: number, z: number, r: number, depth: number) => {
   const g = city.ground.geometry, pos = g.attributes.position.array, col = g.attributes.color.array;
-  const N = city.N, S = WORLD.size, step = S / N, R = r * 1.5;
+  const norm = g.attributes.normal.array;
+  const N = city.N, S = WORLD.size, step = S / N, R = r * 1.5, row = N + 1;
   const i0 = Math.max(0, Math.floor((x - R + S / 2) / step)), i1 = Math.min(N, Math.ceil((x + R + S / 2) / step));
   const j0 = Math.max(0, Math.floor((z - R + S / 2) / step)), j1 = Math.min(N, Math.ceil((z + R + S / 2) / step));
+  let touched = false;
   for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
-    const k = (j * (N + 1) + i) * 3, d = Math.hypot(pos[k] - x, pos[k + 2] - z);
-    if (d > R || pos[k + 1] < -1) continue;
+    const k = (j * row + i) * 3, px = pos[k], pz = pos[k + 2];
+    if (inWater(px, pz) || (px > WAT.x0 && pz <= WAT.z1 - 1.9)) continue;
+    const d = Math.hypot(px - x, pz - z);
+    if (d > R) continue;
+    touched = true;
     const t = d / r;
-    let dy = 0;
-    if (t < 1) dy = -depth * (1 - t * t);
-    else dy = depth * 0.22 * (1 - (t - 1) / 0.5);
+    const dy = t < 1 ? -depth * (1 - t * t) : depth * 0.22 * (1 - (t - 1) / 0.5);
     pos[k + 1] = Math.max(-depth * 1.2, pos[k + 1] + dy * (t < 1 ? 0.8 : 1));
     const s = t < 1.1 ? 0.35 : 0.7 + 0.3 * Math.min(1, (t - 1.1) / 0.4);
     col[k] *= s; col[k + 1] *= s; col[k + 2] *= s;
   }
-  g.attributes.position.needsUpdate = true; g.attributes.color.needsUpdate = true;
-  g.computeVertexNormals();
+  if (!touched) return;
+  const ni0 = Math.max(0, i0 - 1), ni1 = Math.min(N, i1 + 1);
+  const nj0 = Math.max(0, j0 - 1), nj1 = Math.min(N, j1 + 1);
+  const twoStep = step * 2;
+  for (let j = nj0; j <= nj1; j++) for (let i = ni0; i <= ni1; i++) {
+    const il = Math.max(0, i - 1), ir = Math.min(N, i + 1);
+    const jd = Math.max(0, j - 1), ju = Math.min(N, j + 1);
+    const hl = pos[(j * row + il) * 3 + 1], hr = pos[(j * row + ir) * 3 + 1];
+    const hd = pos[(jd * row + i) * 3 + 1], hu = pos[(ju * row + i) * 3 + 1];
+    const nx = hl - hr, ny = twoStep, nz = hd - hu;
+    const inv = 1 / Math.hypot(nx, ny, nz);
+    const k = (j * row + i) * 3;
+    norm[k] = nx * inv; norm[k + 1] = ny * inv; norm[k + 2] = nz * inv;
+  }
+  g.attributes.position.needsUpdate = true;
+  g.attributes.color.needsUpdate = true;
+  g.attributes.normal.needsUpdate = true;
 };
 city.resetGround = () => {
   const g = city.ground.geometry;
@@ -110,7 +130,8 @@ function roadsFor(d: any) {
   for (let k = 0; k < n; k++) {
     const zc = z0 + k * cfg.period, xc = x0 + k * cfg.period;
     if (!(d.id === 'harbour' && zc < -200)) city.roads.push({ axis: 'x', c: zc, a: x0, b: x1, w: cfg.road, district: d.id, id: city.roads.length });
-    city.roads.push({ axis: 'z', c: xc, a: z0, b: d.id === 'harbour' ? -200 : z1, w: cfg.road, district: d.id, id: city.roads.length });
+    const za = d.id === 'harbour' && xc >= WAT.x0 ? -200 : z0;
+    city.roads.push({ axis: 'z', c: xc, a: za, b: z1, w: cfg.road, district: d.id, id: city.roads.length });
   }
 }
 
@@ -123,7 +144,7 @@ function furniture(d: any) {
     for (let t = r.a + 18 + (r.id % 3) * 7; t < r.b - 10; t += lampStep) {
       for (const side of [-1, 1]) {
         const x = r.axis === 'x' ? t : r.c + side * off, z = r.axis === 'x' ? r.c + side * off : t;
-        if (inWater(x, z)) continue;
+        if (inWater(x, z) || !inBounds(x, z, 1.5)) continue;
         if (side > 0 || d.id === 'downtown') B.makeLamp(d.id, x, z);
         else if (d.id !== 'industrial' && genRng() < 0.7) B.makeTree(d.id, x, z, rg(0.8, 1.2));
       }
@@ -133,10 +154,12 @@ function furniture(d: any) {
   for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
     const x = x0 + i * cfg.period, z = z0 + j * cfg.period;
     if (inWater(x, z) || (d.id === 'harbour' && z < -200)) continue;
-    B.makeTrafficLight(d.id, x + off + 1.5, z - off - 1.5);
-    B.makeTrafficLight(d.id, x - off - 1.5, z + off + 1.5);
-    if (genRng() < 0.6) B.makeBusStop(d.id, x + cfg.period * 0.5, z + off + 0.6, false);
-    if (d.id !== 'old' && genRng() < 0.5) B.makeBillboard(d.id, x + cfg.period * 0.3, z - off - 4, false);
+    if (inBounds(x + off + 1.5, z - off - 1.5, 1.5) && !inWater(x + off + 1.5, z - off - 1.5)) B.makeTrafficLight(d.id, x + off + 1.5, z - off - 1.5);
+    if (inBounds(x - off - 1.5, z + off + 1.5, 1.5) && !inWater(x - off - 1.5, z + off + 1.5)) B.makeTrafficLight(d.id, x - off - 1.5, z + off + 1.5);
+    const bsx = x + cfg.period * 0.5, bsz = z + off + 0.6;
+    if (genRng() < 0.6 && inBounds(bsx, bsz, 2) && !inWater(bsx, bsz)) B.makeBusStop(d.id, bsx, bsz, false);
+    const bbx = x + cfg.period * 0.3, bbz = z - off - 4;
+    if (d.id !== 'old' && genRng() < 0.5 && inBounds(bbx, bbz, 5) && !inWater(bbx, bbz)) B.makeBillboard(d.id, bbx, bbz, false);
   }
 }
 
@@ -172,8 +195,7 @@ function genDowntown(d: any) {
 
 function genHarbour(d: any) {
   B.landmarkLighthouse(282, -207);
-  lotLoop(d, 1, 6, (cx, cz, w, h, bi, bj) => {
-    if (bj === 0 && cz > -205) return;
+  lotLoop(d, 1, 6, (cx, cz) => {
     const r = genRng();
     if (r < 0.5) {
       // two long warehouses with wide roofs
@@ -182,8 +204,9 @@ function genHarbour(d: any) {
         B.makeBlock({ district: d.id, x: cx, z: wz, w: rg(48, 62), d: 16, floors: ri(1, 2), fh: 6, mat: pick(['steel', 'concrete']), chunk: 8, L: 4, color: pick([0x6f8ca6, 0x8a9aa6, 0x9aa7a0, 0xa68a6f]), style: 0, name: 'Warehouse' });
       }
     } else {
-      B.makeContainers(d.id, cx - 28, cz - 22, 18, 3, false);
-      B.makeContainers(d.id, cx - 28, cz + 10, 18, 2, false);
+      // 12 m containers (hz=6) spaced 13 m apart with a 6 m aisle between the two blocks
+      B.makeContainers(d.id, cx - 28, cz - 28, 18, 3, false);
+      B.makeContainers(d.id, cx - 28, cz + 16, 18, 2, false);
     }
   });
   for (const x of [60, 150, 240]) B.makeCrane('harbour', x, -211);
@@ -193,12 +216,13 @@ function genHarbour(d: any) {
 }
 
 function genOld(d: any) {
-  B.landmarkClock(-150, 150);
+  // Centered in the reserved Old Quarter market square (block bi=1, bj=1, lot li=1, lj=1)
+  B.landmarkClock(-187.5, 112.5);
   lotLoop(d, 3, 1.6, (cx, cz, w, h, bi, bj, li, lj) => {
     if (bi === 1 && bj === 1 && li === 1 && lj === 1) return; // market square
-    if (bi === 1 && bj === 1 && !(li === 1 && lj === 1)) {
+    if (bi === 1 && bj === 1) {
       if (genRng() < 0.6) B.makeStall(d.id, cx + rg(-2, 2), cz + rg(-2, 2));
-      if (genRng() < 0.5) return;
+      return; // leave room around the 28x20 m clock tower footprint
     }
     if (genRng() < 0.42) { if (genRng() < 0.4) B.makeTree(d.id, cx, cz); return; }
     const brick = genRng() < 0.8;
