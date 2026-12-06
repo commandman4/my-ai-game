@@ -6,12 +6,25 @@ import { G, phys, rnd, rr, bus, clamp, genRng } from './core';
 import { fx } from './fx';
 import { audio } from './audio';
 import { boom } from './destruct';
-import { addStat, unlock } from './stats';
+import { addDamage, addStat, unlock } from './stats';
 import { city } from './city';
-import { DISTRICTS } from './config';
 
 const pal = [0xc43b30, 0x2f6aa6, 0xe0b32a, 0xdadada, 0x3b3f46, 0x4f8f5a, 0xe07a2b, 0x8b5aa0];
 const geoCache: Record<string, THREE.BufferGeometry> = {};
+const matCache: Record<string, THREE.MeshStandardMaterial> = {};
+const sharedUnitBox = new THREE.BoxGeometry(1, 1, 1);
+const sharedBarrelCyl = new THREE.CylinderGeometry(0.14, 0.17, 4.2, 10);
+const sharedSaucerDisc = new THREE.SphereGeometry(1, 24, 12);
+const sharedSaucerDome = new THREE.SphereGeometry(1, 20, 12);
+const sharedSaucerLamp = new THREE.SphereGeometry(0.2, 6, 6);
+const sharedSightMat = new THREE.LineBasicMaterial({ color: 0xff2020, transparent: true, opacity: 0.8 });
+const sharedSaucerDomeMat = new THREE.MeshStandardMaterial({ color: 0x7ee0ff, emissive: 0x2a9fc0, emissiveIntensity: 1, transparent: true, opacity: 0.8 });
+const sharedSaucerLampMat = new THREE.MeshBasicMaterial({ color: 0xffd060 });
+
+const getStdMat = (c: number, r = 0.6, m = 0.3) => {
+  const k = `${c}_${r}_${m}`;
+  return matCache[k] || (matCache[k] = new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: m }));
+};
 const box = (w, h, l, y, z, col) => {
   const g = new THREE.BoxGeometry(w, h, l); g.translate(0, y, z);
   const c = new THREE.Color(col), n = g.attributes.position.count, a = new Float32Array(n * 3);
@@ -21,15 +34,17 @@ const box = (w, h, l, y, z, col) => {
 export function vehGeo(kind: string, col: number) {
   const key = kind + col;
   if (geoCache[key]) return geoCache[key];
-  let g: THREE.BufferGeometry;
-  if (kind === 'car') g = mergeGeometries([box(2, 0.7, 4.4, -0.35, 0, col), box(1.7, 0.65, 2.3, 0.3, -0.2, 0x1d2a38), box(2.1, 0.5, 3.4, -0.65, 0, 0x15181c)]);
-  else if (kind === 'bus') g = mergeGeometries([box(2.6, 2.6, 11, 0.2, 0, col), box(2.64, 0.8, 9.6, 0.55, 0, 0x1d2a38), box(2.7, 0.5, 9, -1, 0, 0x15181c)]);
-  else g = mergeGeometries([box(2.5, 1.3, 7.4, -0.5, -0.6, col), box(2.4, 2.6, 6, 0.35, -0.8, 0xdadad4), box(2.4, 1.2, 1.6, 0.0, 3, 0x1d2a38), box(2.6, 0.5, 6, -1.4, 0, 0x15181c)]);
+  const parts = kind === 'car'
+    ? [box(2, 0.7, 4.4, -0.35, 0, col), box(1.7, 0.65, 2.3, 0.3, -0.2, 0x1d2a38), box(2.1, 0.5, 3.4, -0.65, 0, 0x15181c)]
+    : kind === 'bus'
+      ? [box(2.6, 2.6, 11, 0.2, 0, col), box(2.64, 0.8, 9.6, 0.55, 0, 0x1d2a38), box(2.7, 0.5, 9, -1, 0, 0x15181c)]
+      : [box(2.5, 1.3, 7.4, -0.5, -0.6, col), box(2.4, 2.6, 6, 0.35, -0.8, 0xdadad4), box(2.4, 1.2, 1.6, 0.0, 3, 0x1d2a38), box(2.6, 0.5, 6, -1.4, 0, 0x15181c)];
+  const g = mergeGeometries(parts);
+  for (const p of parts) p.dispose();
   geoCache[key] = g; return g;
 }
 const baseMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.2 });
 const wreckMat = new THREE.MeshStandardMaterial({ color: 0x1b1a19, roughness: 0.9 });
-const deadMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, color: 0x555555 });
 
 const DEF: any = {
   car:    { hx: 1.05, hy: 0.9, hz: 2.2, hp: 100, dens: 0.6, value: 28000, air: false },
@@ -52,17 +67,17 @@ export const vehicles: any = {
     if (kind === 'car' || kind === 'bus' || kind === 'truck') {
       const m = new THREE.Mesh(vehGeo(kind, col), baseMat); m.castShadow = true; g.add(m); g.userData.body = m;
     } else {
-      const M = (c, r = 0.6, m = 0.3) => new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: m });
+      const M = getStdMat;
       const add = (geo, mat, x, y, z, parent = g) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; parent.add(m); return m; };
-      const B = new THREE.BoxGeometry(1, 1, 1);
+      const B = sharedUnitBox;
       const sc = (m, x, y, z) => { m.scale.set(x, y, z); return m; };
       if (kind === 'tank') {
         const olive = M(0x55633f, 0.8, 0.1), dk = M(0x2a2e26, 0.9, 0);
         sc(add(B, olive, 0, 0.15, 0), 2.4, 0.9, 5.2); sc(add(B, dk, -1.35, -0.2, 0), 0.6, 0.8, 5.6); sc(add(B, dk, 1.35, -0.2, 0), 0.6, 0.8, 5.6);
         const tur = new THREE.Group(); tur.position.y = 0.95; g.add(tur); g.userData.turret = tur;
         sc(add(B, olive, 0, 0.1, -0.2, tur), 1.9, 0.8, 2.4);
-        const barrel = add(new THREE.CylinderGeometry(0.14, 0.17, 4.2, 10), dk, 0, 0.2, 2.6, tur); barrel.rotation.x = Math.PI / 2;
-        g.userData.sight = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, 1)]), new THREE.LineBasicMaterial({ color: 0xff2020, transparent: true, opacity: 0.8 }));
+        const barrel = add(sharedBarrelCyl, dk, 0, 0.2, 2.6, tur); barrel.rotation.x = Math.PI / 2;
+        g.userData.sight = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, 1)]), sharedSightMat);
         g.userData.sight.frustumCulled = false; g.userData.sight.visible = false; vehicles.scene.add(g.userData.sight);
       } else if (kind === 'heli') {
         const body = M(0x3e4a3a, 0.6, 0.3);
@@ -76,9 +91,9 @@ export const vehicles: any = {
         sc(add(B, f, 0, 0, 0), 1.3, 1.3, 9); sc(add(B, f, 0, -0.1, 0.5), 11, 0.18, 2.6); sc(add(B, r, 0, 0.9, -4), 0.2, 2, 1.8); sc(add(B, f, 0, 0.2, -4), 4, 0.15, 1.4);
         sc(add(B, M(0x22303a, 0.2, 0.6), 0, 0.7, 1.8), 0.9, 0.5, 1.8);
       } else if (kind === 'saucer') {
-        const s = add(new THREE.SphereGeometry(1, 24, 12), M(0x9aa8b6, 0.25, 0.8), 0, 0, 0); s.scale.set(3.6, 0.9, 3.6);
-        const d = add(new THREE.SphereGeometry(1, 20, 12), new THREE.MeshStandardMaterial({ color: 0x7ee0ff, emissive: 0x2a9fc0, emissiveIntensity: 1, transparent: true, opacity: 0.8 }), 0, 0.6, 0); d.scale.set(1.5, 1.2, 1.5);
-        for (let i = 0; i < 8; i++) { const a = (i / 8) * 6.283; add(new THREE.SphereGeometry(0.2, 6, 6), new THREE.MeshBasicMaterial({ color: 0xffd060 }), Math.cos(a) * 3.2, -0.1, Math.sin(a) * 3.2); }
+        const s = add(sharedSaucerDisc, M(0x9aa8b6, 0.25, 0.8), 0, 0, 0); s.scale.set(3.6, 0.9, 3.6);
+        const d = add(sharedSaucerDome, sharedSaucerDomeMat, 0, 0.6, 0); d.scale.set(1.5, 1.2, 1.5);
+        for (let i = 0; i < 8; i++) { const a = (i / 8) * 6.283; add(sharedSaucerLamp, sharedSaucerLampMat, Math.cos(a) * 3.2, -0.1, Math.sin(a) * 3.2); }
       } else if (kind === 'gunship') {
         const f = M(0x4a5058, 0.5, 0.5);
         sc(add(B, f, 0, 0, 0), 2.6, 2.2, 13); sc(add(B, f, 0, -0.2, 0), 17, 0.25, 3.2); sc(add(B, M(0xa83a2e), 0, 1.6, -5.5), 0.3, 2.4, 2.4); sc(add(B, f, 0, 0.3, -5.6), 6, 0.2, 1.8);
@@ -129,10 +144,21 @@ export const vehicles: any = {
     if (v.bodyType === 'kin') v.body.setNextKinematicTranslation(v.pos);
     if (v.bodyType === 'kin') { const q = v.group.quaternion; v.body.setNextKinematicRotation({ x: q.x, y: q.y, z: q.z, w: q.w }); }
   },
-  remove(v) {
-    if (v.body) { phys.colliderToVehicle.delete(v.collider.handle); phys.world.removeRigidBody(v.body); v.body = null; }
+  markTrafficGone(v) {
+    if (!v.traffic) return;
+    v.traffic = false;
+    vehicles.aliveBy[v.district] = Math.max(0, (vehicles.aliveBy[v.district] || 0) - 1);
+    if (vehicles.aliveBy[v.district] <= 0 && vehicles.totalBy[v.district] > 0) unlock('cleartraffic');
+  },
+  remove(v, countTraffic = false) {
+    if (countTraffic) vehicles.markTrafficGone(v);
+    if (v.body) { phys.colliderToVehicle.delete(v.collider.handle); phys.world.removeRigidBody(v.body); v.body = null; v.collider = null; }
     vehicles.scene.remove(v.group);
-    if (v.group.userData.sight) vehicles.scene.remove(v.group.userData.sight);
+    if (v.group.userData.sight) {
+      vehicles.scene.remove(v.group.userData.sight);
+      v.group.userData.sight.geometry.dispose();
+      v.group.userData.sight = null;
+    }
     const i = vehicles.list.indexOf(v); if (i >= 0) vehicles.list.splice(i, 1);
     if (vehicles.player === v) bus.emit('eject', v);
   },
@@ -142,10 +168,16 @@ export const vehicles: any = {
     const roads = city.roads;
     const make = (kind, n) => {
       for (let i = 0; i < n; i++) {
-        const r = roads[Math.floor(rg() * roads.length)];
-        const t = r.a + 15 + rg() * (r.b - r.a - 30);
-        const dir = rg() < 0.5 ? 1 : -1, lane = dir * r.w * 0.22;
-        const x = r.axis === 'x' ? t : r.c + lane, z = r.axis === 'x' ? r.c + lane : t;
+        let r = null, t = 0, dir = 1, lane = 0, x = 0, z = 0;
+        for (let tries = 0; tries < 20; tries++) {
+          const cand = roads[Math.floor(rg() * roads.length)];
+          if (cand.b - cand.a <= 30) continue;
+          const ct = cand.a + 15 + rg() * (cand.b - cand.a - 30);
+          const cd = rg() < 0.5 ? 1 : -1, cl = cd * cand.w * 0.22;
+          const cx = cand.axis === 'x' ? ct : cand.c + cl, cz = cand.axis === 'x' ? cand.c + cl : ct;
+          if (!city.inWater(cx, cz)) { r = cand; t = ct; dir = cd; lane = cl; x = cx; z = cz; break; }
+        }
+        if (!r) continue;
         const v = vehicles.spawn(kind, x, z, { traffic: true, road: r, yaw: 0, district: r.district });
         v.dir = dir; v.lane = lane; v.t = t; v.speed = 8 + rg() * 6; v.base = v.speed;
         vehicles.driveTraffic(v, 0);
@@ -171,7 +203,6 @@ export const vehicles: any = {
     const f = v.hp / v.maxHp;
     v.stage = f > 0.66 ? 0 : f > 0.33 ? 1 : 2;
     if (v.hp <= 0) { v.state = 'dying'; v.dyingT = v.occupied ? 2.2 : 1.4; v.stage = 3; if (v.occupied) audio.beep(1000, 0.4); }
-    vehicles.syncUI?.(v);
   },
   destroy(v) {
     if (v.state === 'dead') return;
@@ -180,13 +211,12 @@ export const vehicles: any = {
     const big = v.def.hp > 300 ? 2.2 : v.air ? 1.6 : 1;
     boom(p.x, p.y, p.z, 7 * big, 55 * big, { src: 'vehicle', noMark: v.air, fire: 0.5 });
     addStat('vehicles');
-    if (v.traffic) {
-      vehicles.aliveBy[v.district]--;
-      if (vehicles.aliveBy[v.district] <= 0 && vehicles.totalBy[v.district] > 0) unlock('cleartraffic');
-    }
-    if (v.kind === 'heli' && v.lastSrc === 'tank') unlock('tankheli');
+    addDamage(v.value);
+    vehicles.markTrafficGone(v);
+    if (v.kind === 'heli' && (v.lastSrc === 'tank' || v.lastSrc === 'tank-mg')) unlock('tankheli');
     if (v.sliceHit && v.kind !== 'tank') unlock('secret_slice');
     bus.emit('vehicle_down', { v, src: v.lastSrc });
+    if (v.group.userData.sight) v.group.userData.sight.visible = false;
     v.group.userData.body && (v.group.userData.body.material = wreckMat);
     v.group.traverse((o) => { if (o.isMesh && o !== v.group.userData.body) o.material = wreckMat; });
     if (v.occupied) bus.emit('eject', v);
@@ -213,13 +243,24 @@ export const vehicles: any = {
     for (const v of vehicles.list) { if (used.has(v) || v.state === 'dead') continue; const d = Math.hypot(v.pos.x - x, v.pos.z - z); if (d < bd) { bd = d; best = v; } }
     return best;
   },
-  anyNear(x, z, r) { for (const v of vehicles.list) if (v.pos.y < 6 && Math.hypot(v.pos.x - x, v.pos.z - z) < r && !v.air) return true; return false; },
-  pullTo(x, y, z, R, dt, eat) {
+  anyNear(x, y, z, r) {
     for (const v of vehicles.list) {
+      if (v.state === 'dead' || v.air) continue;
+      if (Math.abs(v.pos.y - y) < v.def.hy + 3.5 && Math.hypot(v.pos.x - x, v.pos.z - z) < r) return true;
+    }
+    return false;
+  },
+  pullTo(x, y, z, R, dt, eat) {
+    for (const v of [...vehicles.list]) {
+      if (!vehicles.list.includes(v)) continue;
       if (v.state === 'dead' && !v.body) continue;
       const dx = x - v.pos.x, dy = y - v.pos.y, dz = z - v.pos.z, d = Math.hypot(dx, dy, dz);
       if (d > R) continue;
-      if (d < eat) { vehicles.hurt(v, 9999, 'blackhole'); if (v.state === 'dying') { v.dyingT = 0; } continue; }
+      if (d < eat) {
+        if (v.state !== 'dead') { vehicles.hurt(v, 9999, 'blackhole'); if (v.state === 'dying') vehicles.destroy(v); }
+        vehicles.remove(v, true);
+        continue;
+      }
       if (v.bodyType !== 'dyn') { if (v.occupied) continue; v.disabled = true; vehicles.toDynamic(v); v.air = false; }
       const m = v.body.mass(), f = m * (30 + 500 / (d + 6)) * dt;
       v.body.applyImpulse({ x: (dx / d) * f, y: (dy / d) * f + m * 17 * dt, z: (dz / d) * f }, true);
@@ -227,25 +268,26 @@ export const vehicles: any = {
   },
   laserHit(x, z, r, dt) { for (const v of vehicles.list) if (v.state !== 'dead' && Math.hypot(v.pos.x - x, v.pos.z - z) < r + 2) vehicles.hurt(v, 400 * dt, 'laser'); },
   clearAll() {
-    for (const v of [...vehicles.list]) vehicles.remove(v);
+    for (const v of [...vehicles.list]) vehicles.remove(v, false);
     vehicles.aliveBy = {}; vehicles.totalBy = {}; vehicles.player = null;
   },
   update(dt) {
     for (let i = vehicles.list.length - 1; i >= 0; i--) {
       const v = vehicles.list[i];
+      if (!v) continue;
       v.age += dt;
       if (v.traffic && v.state === 'active' && !v.disabled && v.bodyType === 'kin' && !v.occupied) { v.speed = (v.base || 10) * (v.stage >= 1 ? 0.5 : 1); vehicles.driveTraffic(v, dt); vehicles.apply(v); }
       else if (v.ai === 'patrol' && v.state === 'active' && !v.disabled && !v.occupied && v.bodyType === 'kin') {
-        v.ang += dt * 0.12; const cx = v.district === 'downtown' ? -150 : -150, cz = -150;
+        v.ang += dt * 0.12; const cx = -150, cz = -150;
         const nx = cx + Math.cos(v.ang + v.id) * 110, nz = cz + Math.sin(v.ang + v.id) * 110;
-        v.yaw = Math.atan2(nx - v.pos.x, nz - v.pos.z); v.pos.x = nx; v.pos.z = nz; v.roll = -0.15;
+        v.yaw = Math.atan2(nx - v.pos.x, nz - v.pos.z); v.pos.x = nx; v.pos.z = nz; v.roll = 0.15;
         vehicles.apply(v);
       }
-      if (v.bodyType === 'dyn' && v.body && !v.occupiedPhysics) {
+      if (v.bodyType === 'dyn' && v.body) {
         if (!v.body.isSleeping() || v.occupied) {
           const t = v.body.translation(), q = v.body.rotation();
           v.pos.set(t.x, t.y, t.z); v.group.position.set(t.x, t.y, t.z); v.group.quaternion.set(q.x, q.y, q.z, q.w);
-          if (t.y < -20) { vehicles.remove(v); continue; }
+          if (t.y < -20) { vehicles.remove(v, true); continue; }
         }
       }
       if (v.group.userData.rotor && v.state !== 'dead') v.group.userData.rotor.rotation.y += dt * (v.falling ? 4 : 30);
@@ -292,7 +334,8 @@ bus.on('debris', (e) => {
     if (v.state === 'dead') continue;
     if (Math.abs(v.pos.x - e.x) < 3.2 + v.def.hz * 0.6 && Math.abs(v.pos.z - e.z) < 3.2 + v.def.hz * 0.6 && Math.abs(v.pos.y - e.y) < 3.5) {
       if (e.p.b.sliced > 0 && G.time - e.p.b.sliced < 25) v.sliceHit = true;
-      vehicles.hurt(v, e.e * 3 + 10, 'debris');
+      const dmg = (e.e * 3 + 10) * (v.kind === 'tank' ? 0.12 : 1);
+      vehicles.hurt(v, dmg, 'debris');
     }
   }
 });

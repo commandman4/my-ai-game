@@ -2,7 +2,7 @@
 // Pieces: the single instanced "building material" system. Standing pieces are static colliders (no body);
 // bodies are created lazily when a piece first has to move. Settled debris sleeps and is culled at the budget.
 import * as THREE from 'three';
-import { G, phys, rnd, _v1, _q1, _m1, _s1, _c1, clamp } from './core';
+import { G, phys, genRng, _v1, _q1, _m1, _s1, _c1, clamp } from './core';
 import { MATERIALS, WORLD } from './config';
 import { fx } from './fx';
 import { addDamage } from './stats';
@@ -29,7 +29,7 @@ export function addPiece(b: any, shape: number, cx, cy, cz, hx, hy, hz, matKey: 
   const mat = MATERIALS[matKey];
   const vol = shape === 0 ? 8 * hx * hy * hz : Math.PI * hx * hx * 2 * hy;
   const col = new THREE.Color(color || mat.color);
-  const j = 0.9 + rnd() * 0.2; col.multiplyScalar(j);
+  const j = 0.9 + genRng() * 0.2; col.multiplyScalar(j);
   const p: any = {
     id: W.pieces.length, li: b.pieces.length, b, floor: o.floor || 0, shape, cx, cy, cz, hx, hy, hz, mat: matKey, state: 0, dmg: 0,
     tough: b.landmark ? Infinity : (o.tough ?? mat.tough) * clamp(Math.cbrt(vol) / 2, 0.6, 2.2),
@@ -59,11 +59,12 @@ function buildAdjacency(b: any) {
   }
 }
 
+const GRID_LIM = 180;
 const cellKey = (ix: number, iz: number) => (ix + 200) * 512 + (iz + 200);
 function gridInsert(p: any) {
   const C = WORLD.cell;
-  const x0 = Math.floor((p.cx - p.hx) / C), x1 = Math.floor((p.cx + p.hx) / C);
-  const z0 = Math.floor((p.cz - p.hz) / C), z1 = Math.floor((p.cz + p.hz) / C);
+  const x0 = Math.max(-GRID_LIM, Math.floor((p.cx - p.hx) / C)), x1 = Math.min(GRID_LIM, Math.floor((p.cx + p.hx) / C));
+  const z0 = Math.max(-GRID_LIM, Math.floor((p.cz - p.hz) / C)), z1 = Math.min(GRID_LIM, Math.floor((p.cz + p.hz) / C));
   for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) {
     const k = cellKey(x, z);
     let a = W.grid.get(k); if (!a) { a = []; W.grid.set(k, a); }
@@ -73,9 +74,14 @@ function gridInsert(p: any) {
 
 // query standing pieces within r of a point (distance to AABB). cb(piece, distance)
 export function queryStanding(x: number, y: number, z: number, r: number, cb: (p: any, d: number) => void) {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || r < 0) return;
   const C = WORLD.cell, st = ++W.stamp;
-  const x0 = Math.floor((x - r) / C), x1 = Math.floor((x + r) / C), z0 = Math.floor((z - r) / C), z1 = Math.floor((z + r) / C);
-  for (let ix = x0; ix <= x1; ix++) for (let iz = z0; iz <= z1; iz++) {
+  const x0 = Math.floor((x - r) / C), x1 = Math.floor((x + r) / C);
+  const z0 = Math.floor((z - r) / C), z1 = Math.floor((z + r) / C);
+  if (x1 < -GRID_LIM || x0 > GRID_LIM || z1 < -GRID_LIM || z0 > GRID_LIM) return;
+  const cx0 = Math.max(-GRID_LIM, x0), cx1 = Math.min(GRID_LIM, x1);
+  const cz0 = Math.max(-GRID_LIM, z0), cz1 = Math.min(GRID_LIM, z1);
+  for (let ix = cx0; ix <= cx1; ix++) for (let iz = cz0; iz <= cz1; iz++) {
     const a = W.grid.get(cellKey(ix, iz)); if (!a) continue;
     for (let i = 0; i < a.length; i++) {
       const p = a[i];
@@ -94,7 +100,11 @@ const shaderPatch = (shader: any) => {
 attribute float aStyle; varying vec3 vP; varying vec3 vS; varying float vSt; varying vec3 vNn;`)
     .replace('#include <begin_vertex>', `#include <begin_vertex>
 vP = position + 0.5;
+#ifdef USE_INSTANCING
 vS = vec3(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz), length(instanceMatrix[2].xyz));
+#else
+vS = vec3(1.0);
+#endif
 vSt = aStyle; vNn = normal;`);
   shader.fragmentShader = shader.fragmentShader
     .replace('#include <common>', `#include <common>
@@ -102,18 +112,21 @@ varying vec3 vP; varying vec3 vS; varying float vSt; varying vec3 vNn;`)
     .replace('#include <color_fragment>', `#include <color_fragment>
 {
   float win = 0.0;
+  float fv = vP.y;
   float ax = abs(vNn.x), az = abs(vNn.z);
   if (vSt > 0.5 && (ax > 0.5 || az > 0.5) && vS.y > 1.6) {
     float u = ax > 0.5 ? vP.z : vP.x;
     float su = ax > 0.5 ? vS.z : vS.x;
     float cols = max(1.0, floor(su / 1.7 + 0.5));
+    float rows = max(1.0, floor(vS.y / 3.2 + 0.5));
     float fu = fract(u * cols);
+    fv = fract(vP.y * rows);
     float lo = vSt > 1.5 ? 0.2 : 0.05;
     float mu = step(lo, fu) * step(fu, 1.0 - lo);
-    float mv = step(vSt > 1.5 ? 0.3 : 0.08, vP.y) * step(vP.y, vSt > 1.5 ? 0.78 : 0.94);
+    float mv = step(vSt > 1.5 ? 0.3 : 0.08, fv) * step(fv, vSt > 1.5 ? 0.78 : 0.94);
     win = mu * mv;
   }
-  vec3 wc = vSt > 1.5 ? vec3(0.05, 0.07, 0.1) : vec3(0.24, 0.5, 0.66) * (0.7 + 0.5 * vP.y);
+  vec3 wc = vSt > 1.5 ? vec3(0.05, 0.07, 0.1) : vec3(0.24, 0.5, 0.66) * (0.7 + 0.5 * fv);
   diffuseColor.rgb = mix(diffuseColor.rgb, wc, win * 0.88);
 }`);
 };
@@ -125,6 +138,7 @@ export function finalize() {
     geo.setAttribute('aStyle', style);
     const mat = new THREE.MeshStandardMaterial({ roughness: 0.82, metalness: 0.05, flatShading: true });
     mat.onBeforeCompile = shaderPatch;
+    mat.customProgramCacheKey = () => 'citybreak-piece-windows';
     const m = new THREE.InstancedMesh(geo, mat, Math.max(1, n));
     m.frustumCulled = false; m.castShadow = true; m.receiveShadow = true;
     list.forEach((p, i) => { p.inst = i; p.mesh = m; style.setX(i, p.style); });
@@ -150,6 +164,7 @@ export function finalize() {
   if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
   if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
   W.boxMesh.geometry.attributes.aStyle.needsUpdate = true;
+  W.cylMesh.geometry.attributes.aStyle.needsUpdate = true;
 }
 
 function writeStatic(p: any) {
@@ -264,7 +279,7 @@ export function splitCompound(comp: any) {
   w.removeRigidBody(comp.body);
   comp.body = null;
   for (const p of live) {
-    const s = p._split; const mat = MATERIALS[p.mat];
+    const s = p._split; delete p._split; const mat = MATERIALS[p.mat];
     const body = w.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(s[0], s[1], s[2]).setRotation(q).setLinvel(s[3], s[4], s[5]).setAngvel(av).setLinearDamping(0.04).setAngularDamping(0.5));
     const d = p.shape === 0 ? R.ColliderDesc.cuboid(p.hx, p.hy, p.hz) : R.ColliderDesc.cylinder(p.hy, p.hx);
     d.setDensity(mat.density).setFriction(0.75).setRestitution(mat.restitution);
@@ -339,8 +354,8 @@ export function updatePieces(dt: number) {
       const v = body.linvel(); const sp = Math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
       if (W.onFast && tnow - p.t0 > 0.05) W.onFast(p, sp, t, v);
       p.prevSp = sp;
-      // settle early: slow for ~0.7 s -> force sleep (sleeping steps are nearly free)
-      if (sp < 0.9 && tnow - p.t0 > 0.8) { p.lowT = (p.lowT || 0) + 0.05; if (p.lowT > 0.6) { body.sleep(); p.lowT = 0; } } else p.lowT = 0;
+      // settle early: slow for ~0.6 s of simulated time -> force sleep (frame-rate independent)
+      if (sp < 0.9 && tnow - p.t0 > 0.8) { p.lowT = (p.lowT || 0) + Math.min(0.2, dt * 3); if (p.lowT > 0.6) { body.sleep(); p.lowT = 0; } } else p.lowT = 0;
     }
   }
   for (let i = 0; i < W.compounds.length; i++) {
@@ -387,20 +402,21 @@ export function resetPieces() {
   for (const c of W.compounds) if (c.body) { w.removeRigidBody(c.body); c.body = null; }
   W.compounds.length = 0;
   for (const p of W.pieces) {
+    if (p._split) delete p._split;
     if (p.state === 0) {
       if (p.dmg > 0 || p.emp) { p.dmg = 0; p.emp = false; writeStatic(p); }
-      p.counted = false; p.hitCd = 0;
+      p.counted = false; p.hitCd = 0; p.lowT = 0; p.prevSp = 0;
       continue;
     }
     if (p.state === 1 && p.body) { phys.colliderToPiece.delete(p.collider.handle); w.removeRigidBody(p.body); }
     else if (p.state === 2 && p.collider) { phys.colliderToPiece.delete(p.collider.handle); }
     p.body = null; p.comp = null; p.collider = null;
-    p.state = 0; p.dmg = 0; p.counted = false; p.hitCd = 0;
+    p.state = 0; p.dmg = 0; p.emp = false; p.counted = false; p.hitCd = 0; p.lowT = 0; p.prevSp = 0;
     makeStaticCollider(p);
     writeStatic(p);
   }
-  W.dynOrder.length = 0; W.dynCount = 0;
-  for (const b of W.buildings) { b.standing = b.pieces.length; b.destroyed = false; b.fallen = 0; b.dirty = false; b.srcs.clear(); b.sliced = -99; b.timers = 0; b.passFrac = 0; }
+  W.dynOrder.length = 0; W.dynCount = 0; W.awake = 0; cullTimer = 0;
+  for (const b of W.buildings) { b.standing = b.pieces.length; b.destroyed = false; b.fallen = 0; b.dirty = false; b.srcs.clear(); b.sliced = -99; b.timers = 0; b.passFrac = 0; b.lastX = b.cx; b.lastZ = b.cz; }
   W.dirtyM = W.dirtyC = true;
   W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true;
   if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;

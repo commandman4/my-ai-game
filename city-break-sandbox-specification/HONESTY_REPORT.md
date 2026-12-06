@@ -3,19 +3,19 @@
 ## What this is
 A playable-in-principle destruction sandbox, **but nobody (including me) has seen it render.** The build sandbox has no browser/GPU; I verified the simulation headless in Node and verified that `npm run build` succeeds. Rendering, shaders, post chain, audio, input handling, React UI and camera are **unverified in a browser**. Treat first launch as a test: the likeliest failures are a GLSL compile error in the window shader patch (`pieces.ts`), the particle/post shaders, or a UI wiring slip. Open the console first.
 
-Run: `npm install && npm run build` (single file `dist/index.html`) or `npm run dev`. Headless checks: `npx tsx scripts/sim.ts base|roof|nuke`, `sim2.ts`, `resets.ts`, `idle.ts`.
+Run: `npm ci && npm run build` (single file `dist/index.html`) or `npm run dev`. Headless verification (assertion-backed, non-zero exit on failure): `npm test`, `npm run sim -- base|roof|nuke`, `npm run sim:all`, `npm run sim:resets`.
 
 ## Deviations from the brief
 - React + Vite + TypeScript + Tailwind are used for the shell (environment requirement) and the game files carry `// @ts-nocheck`; not "no framework / no TypeScript". three and Rapier come from npm and are bundled, not vendored files.
-- The "ten-hour protocol" was NOT followed: the whole project was written in one ~75-tool-call session (~35 min wall clock per `clock.sh`). Laws 1 (one system per cycle) and 2 (<=200 lines per write) were broken; there was no play-testing at gates (Habit C, exactly as warned). The STATE ledger below says so.
+- The "ten-hour protocol" was NOT followed: the initial prototype was written in one ~75-tool-call session (~35 min wall clock), followed by a review-and-fix pass. Laws 1 (one system per cycle) and 2 (<=200 lines per write) were broken during initial authoring; there was no live play-testing in a browser (Habit C, as warned). Leftover session timer scratch files (`clock.sh`, `TIME.md`, `STATE.md`) were removed during cleanup.
 - File layout differs from the 28-file contract (see DESIGN_NOTES). No web research was done this session.
 
 ## WORKS (verified headless, not visually)
-- Deterministic 4-district city generator (8,165 pieces, 4 indestructible landmarks), static colliders, lazy dynamic bodies, instancing.
-- Connectivity-based collapse: floor-by-floor release, secondary pass, `needs` anchors for steel, rigid compound collapse for chimneys/cranes/frames/ships, debris->structure damage chain, fire spread, culling to the budget, forced early sleep. Hit under the roof vs at the base give different results (numbers in MEASUREMENTS.md).
-- 100 resets: bodies/colliders/scene objects/maps return to baseline; reset ~300 ms (Node).
-- Every tool/disaster/vehicle code path runs without exceptions in Node (`sim2.ts`).
-- Build succeeds.
+- Deterministic 4-district city generator (~8,100+ pieces, 4 indestructible landmarks), static colliders, lazy dynamic bodies, instancing, non-overlapping harbour containers, clear clock-tower landmark plaza, and water-bounded harbour roads/traffic/pedestrians.
+- Connectivity-based collapse: bucketed 0-1 BFS with fixed-point `needs` propagation, floor-by-floor release, secondary pass, rigid compound collapse for chimneys/cranes/frames/ships, debris->structure damage chain, moving-piece fire and C4/TNT attachment, culling to the budget, `dt`-scaled forced early sleep. Hit under the roof vs at the base give different results (numbers in MEASUREMENTS.md).
+- Headless regression test suite (`npm test`) and assertion-backed `sim`, `sim:all`, and `sim:resets` (verifying exact body/collider/scene/map counts after reset, including volcano cone colliders).
+- Every tool/disaster/vehicle code path runs without exceptions in Node (`npm run sim:all`).
+- Single-file production build succeeds (`npm run build`).
 
 ## PARTIAL
 - **F9 / performance:** unmeasured in a browser. In Node, >~300-400 awake pieces exceed the 5 ms physics budget; big disasters (quake, tornado, tsunami) run 13-15 ms/step there. Adaptive quality is implemented but untested live. Static collider count (8.2k) alone costs ~1.3 ms/step.

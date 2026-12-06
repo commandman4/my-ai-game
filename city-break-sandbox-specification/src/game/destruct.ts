@@ -20,7 +20,7 @@ export function initDestruct() {
   fx.hooks.burn = burn; fx.hooks.spread = spreadFire;
 }
 export function resetDestruct() {
-  dirtyList.length = 0; timers.length = 0;
+  dirtyList.length = 0; timers.length = 0; quakeAcc = 0; _st.clear();
   for (const b of W.buildings) { b.beat2 = false; b.weaken = 0; b.dirtyQ = false; b.reported = false; }
   for (const k in districtTotals) districtTotals[k].down = 0;
 }
@@ -118,25 +118,61 @@ export function boom(x: number, y: number, z: number, radius: number, power: num
 const INF = 1e9;
 function supportLimit(b: any) { return Math.max(0, b.L - (b.weaken || 0)); }
 
-// a piece with `needs` (e.g. a beam spanning two columns) is only supported while ALL its anchors stand
-function needsOK(P: any[], p: any) {
+// a piece with `needs` (e.g. a beam spanning two columns) is only supported while ALL its anchors are standing & active
+function needsOK(P: any[], p: any, active: Uint8Array) {
   if (!p.needs) return true;
-  for (let i = 0; i < p.needs.length; i++) if (P[p.needs[i]].state !== 0) return false;
+  for (let i = 0; i < p.needs.length; i++) {
+    const idx = p.needs[i];
+    if (P[idx].state !== 0 || !active[idx]) return false;
+  }
   return true;
 }
 
 export function collapse(b: any) {
   b.dirtyQ = false;
   const P = b.pieces, n = P.length;
-  const c = new Float32Array(n).fill(INF);
-  const q: number[] = [];
-  for (let i = 0; i < n; i++) if (P[i].state === 0 && P[i].root) { c[i] = 0; q.push(i); }
-  for (let h = 0; h < q.length; h++) {
-    const i = q[h], p = P[i], ci = c[i];
-    for (const j of p.up) if (P[j].state === 0 && c[j] > ci && needsOK(P, P[j])) { c[j] = ci; q.push(j); }
-    for (const j of p.side) if (P[j].state === 0 && c[j] > ci + 1 && needsOK(P, P[j])) { c[j] = ci + 1; q.push(j); }
-  }
   const L = supportLimit(b);
+  const c = new Float32Array(n);
+  const active = new Uint8Array(n);
+  let hasNeeds = false;
+  for (let i = 0; i < n; i++) {
+    if (P[i].state === 0) active[i] = 1;
+    if (P[i].needs) hasNeeds = true;
+  }
+  // True 0-1 BFS via cost-bucket rings (repeated only when a `needs` anchor becomes unsupported)
+  const cap = Math.max(2, Math.ceil(L) + 2);
+  const buckets: number[][] = Array.from({ length: cap }, () => []);
+  for (let pass = 0; pass < 8; pass++) {
+    c.fill(INF);
+    for (let k = 0; k < cap; k++) buckets[k].length = 0;
+    for (let i = 0; i < n; i++) {
+      if (active[i] && P[i].root && needsOK(P, P[i], active)) { c[i] = 0; buckets[0].push(i); }
+    }
+    for (let cost = 0; cost <= L; cost++) {
+      const q = buckets[cost];
+      for (let h = 0; h < q.length; h++) {
+        const i = q[h];
+        if (c[i] !== cost) continue;
+        const p = P[i];
+        for (const j of p.up) {
+          if (active[j] && c[j] > cost && needsOK(P, P[j], active)) { c[j] = cost; q.push(j); }
+        }
+        const next = cost + 1;
+        if (next <= L) {
+          const nq = buckets[next];
+          for (const j of p.side) {
+            if (active[j] && c[j] > next && needsOK(P, P[j], active)) { c[j] = next; nq.push(j); }
+          }
+        }
+      }
+    }
+    if (!hasNeeds) break;
+    let dropped = false;
+    for (let i = 0; i < n; i++) {
+      if (active[i] && c[i] > L) { active[i] = 0; dropped = true; }
+    }
+    if (!dropped) break;
+  }
   const U: any[] = [];
   for (let i = 0; i < n; i++) if (P[i].state === 0 && c[i] > L) U.push(P[i]);
   if (!U.length) { b.weaken = 0; checkDestroyed(b); return 0; }
@@ -205,10 +241,13 @@ export function updateDestruct() {
     const t = timers[i];
     if (G.time < t.t) continue;
     timers.splice(i, 1);
-    if (t.weakenBoost) t.b.weaken = (t.b.weaken || 0) + t.weakenBoost;
-    t.b.beat2 = !!t.weakenBoost && t.b.beat2;
-    collapse(t.b);
-    if (t.weakenBoost) t.b.beat2 = false;
+    if (t.weakenBoost) {
+      t.b.weaken = (t.b.weaken || 0) + t.weakenBoost;
+      collapse(t.b);
+      t.b.beat2 = false;
+    } else {
+      collapse(t.b);
+    }
   }
   // buildings damaged this frame
   const list = dirtyList.splice(0, dirtyList.length);
@@ -228,19 +267,21 @@ function onFast(p: any, sp: number, t: any) {
   if (sp > 7 && p.mass > 3 && G.time - p.hitCd > 0.15) {
     const rad = Math.max(p.hx, p.hy, p.hz) + 0.35;
     const e = 0.5 * p.mass * sp * sp * 0.012;
+    const debrisSrc = p.b.srcs.size === 1 && p.b.srcs.has('quake') ? 'quake' : 'debris';
     let hit = false;
-    queryStanding(t.x, t.y, t.z, rad, (q) => { if (q.b !== p.b || G.time - p.t0 > 0.4) { damagePiece(q, e, 'debris', t.x, t.y, t.z, 0.35); hit = true; } });
+    queryStanding(t.x, t.y, t.z, rad, (q) => { if (q.b !== p.b || G.time - p.t0 > 0.4) { damagePiece(q, e, debrisSrc, t.x, t.y, t.z, 0.35); hit = true; } });
     if (hit) p.hitCd = G.time;
     bus.emit('debris', { p, x: t.x, y: t.y, z: t.z, sp, e });
   }
 }
 
 // ---- fire ----
+let burnTick = 0;
 function burn(p: any, dt: number) {
   if (p.state !== 0) return;
   p.dmg += dt * 0.04 * (p.flam || 0.2);
   if (p.dmg >= 1) { release(p, rr(-1, 1), 1, rr(-1, 1)); }
-  else if ((G.frame = (G.frame || 0) + 1) % 10 === 0) setColor(p);
+  else if (++burnTick % 10 === 0) setColor(p);
 }
 export function ignite(x: number, y: number, z: number, src = 'fire', chain = 1) {
   let best: any = null, bd = 1e9;
@@ -294,12 +335,13 @@ export function quakeTick(dt: number, mag: number) {
   }
 }
 
-export function dynamicInRadius(x: number, y: number, z: number, radius: number, cb: (body: any) => void) {
+export function dynamicInRadius(x: number, y: number, z: number, radius: number, cb: (body: any, col: any) => void) {
   const R = phys.R; stampB++;
   phys.world.intersectionsWithShape({ x, y, z }, { x: 0, y: 0, z: 0, w: 1 }, new R.Ball(radius), (col: any) => {
     const body = col.parent();
     if (!body || !body.isDynamic() || _st.get(body.handle) === stampB) return true;
     _st.set(body.handle, stampB); cb(body, col); return true;
   }, R.QueryFilterFlags.EXCLUDE_FIXED);
+  if (_st.size > 4000) _st.clear();
 }
 export { setRaw };
