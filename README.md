@@ -4,6 +4,8 @@ A 3D browser city-destruction sandbox built with Three.js (`0.187`), Rapier3D (`
 
 The application lives in **`city-break-sandbox-specification/`**.
 
+**Play online (GitHub Pages):** https://commandman4.github.io/my-ai-game/ *(auto-deployed from `main` via `.github/workflows/pages.yml`)*
+
 ## Getting Started
 
 ```bash
