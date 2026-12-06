@@ -30,7 +30,7 @@ export interface Persist {
 function fresh(): Persist {
   return {
     settings: { ...DEFAULT_SETTINGS },
-    stats: { playTime: 0, buildings: 0, vehicles: 0, hijacked: 0, weapons: 0, peds: 0, damage: 0, billboards: 0, busstops: 0, resets: 0 },
+    stats: { playTime: 0, buildings: 0, bridges: 0, vehicles: 0, hijacked: 0, weapons: 0, peds: 0, damage: 0, billboards: 0, busstops: 0, resets: 0 },
     achievements: {},
     power: Object.fromEntries(TOOLS.map((t) => [t.id, 1])),
   };
@@ -110,8 +110,16 @@ export const ui = createStore({
   achievements: { ...persist.achievements },
   slowmo: false,
   c4: 0,
+  snapshots: 0,
+  responderStage: 0,
+  spectacleLocked: false,
+  auditOn: false,
+  auditOffenders: 0,
+  refCubeOn: false,
+  bridgesIntact: 7,
+  challenge: null as any,
   vehicle: null as null | { kind: string; hp: number; stage: number; ammo: string; hint: string; thermal: boolean },
-  perf: { fps: 60, ms: 16, bodies: 0, active: 0, calls: 0, tris: 0, tier: 'high', physMs: 0, mem: 0, particles: 0 },
+  perf: { fps: 60, ms: 16, bodies: 0, active: 0, calls: 0, tris: 0, tier: 'high', physMs: 0, mem: 0, particles: 0, lod0: 0, lodTotal: 0 },
   showDebug: false,
   ready: false,
   loadMsg: 'Loading physics…',

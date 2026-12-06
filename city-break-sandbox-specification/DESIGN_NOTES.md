@@ -1,63 +1,42 @@
-# DESIGN NOTES - CITY BREAK / PORT MERIDIAN
+# DESIGN_NOTES.md — Port Meridian v3.0 Architecture
 
-## Decisions where the spec was silent or conflicted with the environment
-- **Stack:** the build environment fixes React + Vite + TypeScript + Tailwind, and `npm run build` must produce a single `dist/index.html`. The spec asked for "no framework, no bundler, no TypeScript". The *game* is framework-free (`src/game/*`, plain modules, `// @ts-nocheck`), React only renders the HUD/panels/screens (`src/ui/*`, `src/App.tsx`). three@0.187.0 and @dimforge/rapier3d-compat@0.21.0 are installed from npm and bundled (WASM inlined) instead of vendored files.
-- **File layout:** the 28-file layout was not followed one-to-one. Merged/renamed: `pieces.ts` (instancing, adjacency, bodies, compounds, cull), `destruct.ts` (damage, blast, structural walk, fire), `buildings.ts`, `city.ts`, `vehicles.ts` + `vehicleTools.ts`, `weapons.ts`, `disasters.ts`, `feed.ts`, `stats.ts` (also holds the 20 achievements), `game.ts` (boot, loop, input, postfx, adaptive quality), `audio.ts` (also sfx). Extra files: `core.ts` (PRNG, bus, shared state, Rapier bootstrap), `camera.ts`, `peds.ts`.
-- **One InstancedMesh for all building pieces** (+ one for cylinders) instead of "one merged mesh per building plus hidden pieces". Every piece is an instance; standing pieces have a static collider and no body. This gives 2 draw calls for ~8,200 pieces and makes "swap intact for pieces" free.
-- **Windows** are drawn by an `onBeforeCompile` patch on the instanced material (per-piece window grid from instance scale, guarded by `#ifdef USE_INSTANCING`, with `customProgramCacheKey`), no textures.
-- **Seeds:** city generation `genRng(20261201)` (including piece color jitter); gameplay `rnd(777)`. Both mulberry32 in `core.ts`.
-- Input scheme: Space recentres on the cursor (as spec); **G** detonates TNT/C4; **Z** slow-mo (or plane zoom when piloting the plane); **C** cinematic wide shot; **V** toggles low sun; **Backspace** instant reset; digits 1-9 arm the first nine tools; **F3** debug overlay. Global shortcuts (`G`, `Z`, `V`, `Backspace`, `F3`) also work while piloting vehicles.
-- Slow motion scales the simulated step (`world.timestep = (1/60) * timeScale`), the loop still runs and renders at full rate. Audio pitch follows `G.timeScale`.
+## Overview
+**CITY BREAK: Port Meridian v3.0** is a browser-based, single-file-bundle 3D destruction sandbox built with Three.js `0.187.0` (WebGL2), Rapier3D `0.21.0` (`@dimforge/rapier3d-compat`), React `19.2.6`, and Vite `7.3.7` (`vite-plugin-singlefile`).
 
-## Destruction model (as built)
-Piece = box/cylinder with material, toughness, mass, value. Building = list of pieces + adjacency (`up` = piece above rests on me, `side` = lateral contact). Support walk (`collapse()` in destruct.ts): bucketed 0-1 BFS from ground-touching pieces iterated to a fixed point with `needsOK`; going up is free, going sideways costs 1 and is capped by the material limit `L` (glass 2, concrete 2, brick 3, steel 6; per-building override). Pieces with `needs` (steel beams, pipe-rack runs) are only supported while all their anchors stand and remain supported - this is what makes a steel frame fail when one leg goes.
-- Non-rigid buildings fall **floor by floor**: the lowest unsupported storeys are released first, further storeys on following beats (0.16-0.34 s), and a **secondary pass** (0.2-0.6 s later) lowers the lateral limit by one, so marginal sections that survived the first beat follow. 
-- Rigid buildings (steel frames, chimneys, silos, cranes, ships) convert the unsupported cluster into ONE compound rigid body that topples, then splits into pieces when it lands (impact detected as a speed drop) or after 5 s.
-- Falling pieces damage what they hit (throttled speed check, no contact events), so collapses chain. Impact dust/thumps use the same check.
-- Steel damage per hit is capped at 0.5 of its toughness: it takes two separate hits (so a nuke's early heat wave bends, its pressure wave breaks).
-- Persistence: damage and broken pieces stay until reset, so a half-destroyed building behaves differently later.
+All gameplay state lives in decoupled TypeScript modules under `src/game/` so the entire physics, world-generation, AI, weapons, and geometry-audit stack executes natively in headless Node (`scripts/test.ts`, `sim.ts`, `sim2.ts`, `resets.ts`). React (`src/ui/Hud.tsx`, `src/ui/Screens.tsx`) subscribes to a lightweight `useSyncExternalStore` store (`src/game/store.ts`).
 
-## Material table (config.ts MATERIALS)
-| material | toughness | density | lateral limit L | chunk (m) | dust | notes |
-|---|---|---|---|---|---|---|
-| glass | 26 | 0.8 | 2 | 3.0 (towers use 6) | pale blue | fragile, shatter sound, tall = long collapse |
-| concrete | 85 | 2.4 | 2 | 5.2 | grey | heavy, thumps |
-| brick | 45 | 1.8 | 3 | 3.4 | terracotta | crumbles, leaning partial structures |
-| steel | 150 (max 0.5 per hit) | 3.5 | 6 (frames: 1 + `needs`) | 4.0 | steel grey | rigid compound collapse |
-| wood / leaf | 8 / 6 | 0.7 / 0.25 | - | - | tan / green | flammable (fire spreads) |
-| tank | 45 | 0.5 | - | - | white | light, launches |
+## Core Subsystems (v3.0 Overhaul)
 
-## Districts (what makes them different structurally)
-- **Downtown** (NW): tall glass towers 8-15 floors, concrete mid-rises, plazas; landmark Meridian Spire (indestructible). Fragile, tall, long collapses.
-- **Harbour** (NE): steel/concrete warehouses with wide roof slabs, container stacks, 3 quay cranes (rigid, topple), 2 ships, piers, real water with a sunken sea-floor collider (debris sinks), lighthouse landmark.
-- **Old Quarter** (SW): dense small brick/concrete houses, narrow roads (75 m grid), market stalls, trees; flammable; clock tower landmark.
-- **Industrial** (SE): steel frames (leg removal takes the frame), silos, chimneys (topple as one body), storage tanks (light, fly), pipe racks, factory halls; cooling tower landmark.
+### D1 — Collision Filtering & Self-Damage Elimination (`src/game/groups.ts`, `vehicleTools.ts`, `destruct.ts`)
+- Six distinct collision groups (`WORLD`, `DEBRIS`, `VEHICLE`, `PROJECTILE`, `PED`, `SENSOR`) packed with Rapier 0.21.0's high-16 membership / low-16 filter convention (`packGroups`).
+- Raycasts & shape queries pass `QueryFilterFlags.EXCLUDE_SENSORS`, group masks (`QUERY_PROJECTILE`, `QUERY_AIM`, `QUERY_SIGHT`, `QUERY_DYNAMIC`), `excludeCollider`, and `excludeRigidBody`.
+- Muzzle clearance (`ensureMuzzleClear`), armed-in-flight thresholds (`armTime`, `minArmDistance`, `canDetonate`), downward bomb release impulse on planes, removal of saucer self-kill overcharge, and `ownerId`/`excludeBody` blast exclusions ensure zero vehicle self-damage under sustained fire.
 
-## Answer matrix (best / worst) - also shown in the tool tooltips
-| tool | best against | worst against |
-|---|---|---|
-| TNT | a small target, precisely | an entire block |
-| C4 | a planned multi-point hit | a moving target |
-| Mine | traffic, chokepoints | structures |
-| Rocket | single elevated target | crowds of debris |
-| Missile | one specific building | area denial |
-| Nuke | everything | subtlety, and the frame rate |
-| Meteor | a single tower, vertically | wide districts |
-| Orbital laser | cutting a line, sweeping | a solid steel frame |
-| Black hole | removing a building whole | making debris |
-| EMP | vehicles, electronics | buildings, entirely |
-| Blade | one floor of a tower | anything on the ground |
-| Tesla | clusters, wet streets | isolated targets |
-| Earthquake | tall buildings, wide area | low masonry |
-| Tornado | light structures, debris | reinforced steel frames |
-| Volcano | long duration, fire spread | instant demolition |
-| Thunderstorm | tall conductive things | low targets |
-| Tsunami | coastal blocks, debris cull | inland targets |
-| Tank | ground targets | air |
-| Helicopter | chasing targets | precision |
-| Gunship | sustained fire | being mobile |
-| Plane | long strafing runs | tight spaces |
-| Saucer | mischief | patience |
+### D2 — 9× World, 8 Districts, River & Bridges, LOD Streaming (`config.ts`, `city.ts`, `buildings.ts`, `pieces.ts`)
+- World spans **`1800 × 1800 m` (`3.24 km²`)**, 9× the pre-v3.0 `600 × 600 m` footprint.
+- **8 districts:** `downtown`, `spire`, `harbour` (bay `x∈[320,900], z∈[-900,-440]`), `old`, `industrial`, `residential` (Bayside Heights), `airport` (runway, ATC tower, hangars, radar, Terminal & Concourse B), and `riverford` (`80 m` river `z∈[370,450]`).
+- **7 destructible bridges** at `x = -720..720` (step `240 m`) wired directly into a `39`-node, `64`-edge arterial road graph with Dijkstra routing (`city.findRoute`).
+- **The Grand Spire** (`142 m` at `(0, -600)`): outer curtain-wall shell destructible piece-by-piece around an indestructible central steel core; emits `spire_hollowed` once the outer shell collapses.
+- **LOD0 ↔ LOD1 streaming** (`streamBuildings`) around camera focus with hysteresis (`460 m` promote / `620 m` demote, scaled across `high`/`med`/`low`/`min` quality tiers).
 
-## Power slider
-Every tool has 0.5x-2.0x, persisted per tool in localStorage. It multiplies radius and power together (and so impulse and number of pieces broken). Vehicle weapons read the slider of their vehicle id (`persist.power[kind]`) but the slider is only shown while a tool is armed, so it is set before spawning the vehicle.
+### D3 — Automated Geometry Audit (`src/game/audit.ts`)
+- Checks seven classes of defects: **G1** non-unit parent scales, **G2** degenerate boxes/zero-area geometry, **G3** piece/collider mismatches, **G4** inverted triangle winding, **G5** floating/sunk bases, **G6** coplanar decal z-fighting, **G7** static piece overlaps.
+- Accessible both headless (enforced as 0-offender assertion in `npm test`) and in-game via **`F4`** (red wireframe highlight markers) alongside a **`Shift+F3`** `1.8 m` human-scale reference cube.
+
+### D4 — Procedural PBR & Triplanar Shader (`src/game/textures.ts`, `pieces.ts`)
+- Deterministic seeded `Uint8Array` albedo, Sobel height-derived normal, and roughness maps packed into WebGL2 `DataArrayTexture` (`6` building layers) + ground asphalt `DataTexture` (`64 texels/m`, `5.25 MB` base / `7.00 MB` w/ mipmaps).
+- `onBeforeCompile` triplanar projection anchored to each piece's rest pose (`aRestPos`) blends window facades, vertical ground grime (`0–6 m`), tall-tower sky lift, rain wetness darkening/roughness drop (`uRain`), and view-space normal perturbations.
+
+### D5 — Atmosphere, Weather Synergy, FX & Camera (`atmosphere.ts`, `fx.ts`, `camera.ts`)
+- Gradient sky dome shader, `FogExp2`, procedural `PMREMGenerator` environment lighting, 2048×2048 `PCFShadowMap` tracking focus, `OutputPass` post-processing chain.
+- **Time of day** (`dawn`, `noon`, `dusk`, shortcut `V`) and **Weather** (`clear`, `rain`, `storm`, shortcut `U`). Weather modifies gameplay: rain/storm boost **Tesla** damage & hops (`1.45×` / `1.85×`) and range (`1.35×` / `1.65×`), settle dust faster (`1.85×` / `2.4×` drag), dampen fire spread (`0.4×` / `0.2×`), spawn rain streak particles, and trigger ambient storm lightning.
+- **4,800 pooled particles** (`3,000` dust + `1,800` glow), persistent aftermath smoke/ember plumes (cap 24, rain-quenched), **3 distinct camera shake curves** (`recoil`, `explosion`, `rumble`), and dynamic FOV scaled by chase vehicle speed & blast trauma (`near = 0.6 m`, `far = 4800 m`).
+
+### D6 — Traffic FSM, Crowd AI & Pacing Director (`vehicles.ts`, `peds.ts`, `ai.ts`)
+- **Traffic (`60` vehicles):** 5-state FSM (`CRUISE`, `FOLLOW`, `YIELD`, `FLEE`, `STOPPED`), 2 s headway spacing, river-crossing graph commuters that immediately reroute via Dijkstra when `bridge_down` fires.
+- **Pedestrians (`160` peds, `1.8 m` scale):** 4-state FSM (`WANDER`, `STARTLE`, `FLEE`, `DOWN`) fleeing away from nearby explosions.
+- **AI Director (`director`):** 3 escalation stages (`heat >= 14 / 36 / 68`), belief/last-known incident position, retreat below `35%` HP, **strictly off-screen spawns** verified against `THREE.Frustum` (`isInsideCameraFrustum`, `>= 180 m` from focus), `spectacleLocked` spawn freeze during massive collapses (`awake > 220` or `dynCount > 82%` budget), and opt-in `settings.combat` (off by default).
+
+### B8 — Extra Tools, Rewind Snapshots & Challenges (`weapons.ts`, `challenges.ts`, `Hud.tsx`, `Screens.tsx`)
+- **4 new tools:** `crane` (swinging steel wrecking-ball pendulum), `tunneler` (subterranean charge firing 7 sequential sinkhole craters), `levitator` (anti-gravity dome hoisting debris/vehicles for 4.5 s before slamming them down), and `reverser` (restores standing piece state from a **3-deep snapshot ring buffer** auto-captured before destructive activations).
+- **12 seeded challenges** spanning all 8 districts, bridges, The Grand Spire, storm Tesla chains, airport raid, cranes, levitator, traffic gridlock, and metro damage goals, plus district fast-travel in the Pause menu.

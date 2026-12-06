@@ -91,7 +91,11 @@ export class GodCamera {
       dlook = this.target;
     } else { dpos = this.chase.pos; dlook = this.chase.look; dfov = this.chase.fov; }
     const kk = this.mode === 'god' && this.trans <= 0 ? 1 : 1 - Math.exp(-(this.mode === 'god' ? 3.5 : 5) * dt);
-    this.curPos.lerp(dpos, kk); this.curLook.lerp(dlook, kk); this.fov = lerp(this.fov, dfov, 1 - Math.exp(-6 * dt));
+    // Dynamic FOV punch from big blasts & high-speed chase movement (Section 6.5)
+    const speedBoost = this.mode === 'chase' && G.playerSpeed ? clamp((G.playerSpeed - 25) * 0.14, 0, 12) : 0;
+    const blastFov = (G.settings?.reducedMotion ? 0 : fx.trauma * fx.trauma * 4.5);
+    const targetFov = clamp(dfov + speedBoost + blastFov, 18, 84);
+    this.curPos.lerp(dpos, kk); this.curLook.lerp(dlook, kk); this.fov = lerp(this.fov, targetFov, 1 - Math.exp(-6 * dt));
     fx.shakeOffset(this.shake);
     const c = this.camera;
     c.position.copy(this.curPos).add(this.shake);

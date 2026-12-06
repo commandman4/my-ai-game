@@ -2,6 +2,8 @@
 import { ui } from '../game/store';
 import { game } from '../game/game';
 import { ACHIEVEMENTS } from '../game/stats';
+import { DISTRICTS } from '../game/config';
+import { CHALLENGES, challenges } from '../game/challenges';
 import { useUI, Money } from './Hud';
 
 const Frame = ({ title, children, onClose, wide = false }: any) => (
@@ -46,20 +48,21 @@ export function Screens() {
         <div className="text-center">
           <div className="text-[11px] uppercase tracking-[0.5em] text-slate-300">Destruction sandbox</div>
           <h1 className="text-6xl sm:text-8xl font-black tracking-tight text-white" style={{ textShadow: '0 4px 30px rgba(255,120,50,.6)' }}>CITY BREAK</h1>
-          <div className="text-slate-200 mt-1 tracking-widest">PORT MERIDIAN</div>
+          <div className="text-slate-200 mt-1 tracking-widest">PORT MERIDIAN · v3.0 · 3.24 KM²</div>
         </div>
         <div className="glass rounded-2xl p-5 text-center max-w-md w-full">
           <div className="text-[10px] uppercase tracking-widest text-slate-400">Lifetime damage</div>
           <Money value={damage} className="text-4xl font-black text-orange-400 tabular-nums" />
           <div className="text-xs text-slate-300 mt-3 leading-relaxed">
-            Drag to orbit · wheel zooms toward the cursor · right-drag pans · WASD/QE/RF move the camera<br />
-            Pick a tool on the right, click the city. Click a vehicle with no tool armed to hijack it.<br />
-            Z slow motion · C cinematic wide view · G detonate · Backspace reset
+            Drag to orbit · wheel zooms toward the cursor · right-drag pans · WASD/QE/RF move<br />
+            8 districts · 7 destructible bridges · The Grand Spire · 4 new tools · 12 challenges<br />
+            V time-of-day · U weather · Z slow-mo · G detonate · F3 debug · F4 audit · Backspace reset
           </div>
           <div className="flex gap-2 justify-center mt-4 flex-wrap">
             <button className="hud-btn on text-base" disabled={!ready} onClick={() => game.start()}>{ready ? 'Play' : loadMsg}</button>
+            <button className="hud-btn" disabled={!ready} onClick={() => game.setScreen('challenges')}>Challenges</button>
             <button className="hud-btn" onClick={() => game.setScreen('settings')}>Settings</button>
-            <button className="hud-btn" onClick={() => game.setScreen('achievements')}>Achievements</button>
+            <button className="hud-btn" onClick={() => game.setScreen('achievements')}>Awards</button>
           </div>
         </div>
       </div>
@@ -69,11 +72,46 @@ export function Screens() {
       <Frame title="Paused" onClose={close}>
         <div className="grid gap-2">
           <button className="hud-btn on" onClick={close}>Resume</button>
+          <button className="hud-btn" onClick={() => game.setScreen('challenges')}>Challenges (12)</button>
           <button className="hud-btn" onClick={() => { game.reset(); close(); }}>Reset city</button>
           <button className="hud-btn" onClick={() => game.setScreen('settings')}>Settings</button>
           <button className="hud-btn" onClick={() => game.setScreen('stats')}>Statistics</button>
           <button className="hud-btn" onClick={() => game.setScreen('achievements')}>Achievements</button>
           <button className="hud-btn" onClick={() => game.setScreen('title')}>Title screen</button>
+        </div>
+        <div className="mt-4 pt-3 border-t border-white/10">
+          <div className="text-[10px] uppercase tracking-widest text-slate-400 mb-2">Fast-travel districts</div>
+          <div className="grid grid-cols-2 gap-1.5">
+            {DISTRICTS.map((d) => (
+              <button key={d.id} className="hud-btn text-xs py-1" onClick={() => { game.jumpToDistrict(d.id); close(); }}>{d.name}</button>
+            ))}
+          </div>
+        </div>
+      </Frame>
+    );
+  if (screen === 'challenges')
+    return (
+      <Frame title={`Challenges ${challenges.completed.size}/${CHALLENGES.length}`} onClose={close} wide>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          {CHALLENGES.map((c) => {
+            const done = challenges.completed.has(c.id);
+            return (
+              <div key={c.id} className={`rounded-xl p-3 border text-xs flex flex-col justify-between gap-2 ${done ? 'border-emerald-400/70 bg-emerald-500/15' : 'border-white/10 bg-white/5'}`}>
+                <div>
+                  <div className="flex justify-between items-center gap-1">
+                    <span className="font-bold text-orange-300 text-sm">{c.title}</span>
+                    {done && <span className="text-emerald-300 font-bold">DONE</span>}
+                  </div>
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400 mt-0.5">{c.district} · {c.tod} · {c.weather} · {c.timeLimit}s</div>
+                  <div className="text-slate-200 mt-1.5 leading-snug">{c.desc}</div>
+                </div>
+                <div className="flex items-center justify-between pt-1">
+                  <span className="text-amber-300 font-semibold">{c.goalLabel}</span>
+                  <button className="hud-btn on text-[11px] py-1 px-2.5" onClick={() => game.startChallenge(c.id)}>Launch</button>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </Frame>
     );
@@ -89,11 +127,23 @@ export function Screens() {
             {['auto', 'high', 'med', 'low', 'min'].map((q) => <option key={q} value={q}>{q}</option>)}
           </select>
         </Row>
-        {[['shadows', 'Shadows'], ['bloom', 'Bloom'], ['vignette', 'Vignette and grain'], ['feed', 'Social feed'], ['reducedMotion', 'Reduced motion'], ['cbSafe', 'Colour-blind safe dust (no red/green)']].map(([k, l]) => (
+        <Row label="Time of day (V)">
+          <select className="bg-slate-800 rounded px-2 py-1" value={st.tod || 'noon'} onChange={(e) => set({ tod: e.target.value })}>
+            {['dawn', 'noon', 'dusk'].map((q) => <option key={q} value={q}>{q}</option>)}
+          </select>
+        </Row>
+        <Row label="Weather (U)">
+          <select className="bg-slate-800 rounded px-2 py-1" value={st.weather || 'clear'} onChange={(e) => set({ weather: e.target.value })}>
+            {['clear', 'rain', 'storm'].map((q) => <option key={q} value={q}>{q}</option>)}
+          </select>
+        </Row>
+        {[['shadows', 'Shadows'], ['bloom', 'Bloom'], ['vignette', 'Vignette and grain'], ['feed', 'Social feed'], ['responders', 'Emergency responders'], ['combat', 'Responder combat (opt-in)'], ['reducedMotion', 'Reduced motion'], ['cbSafe', 'Colour-blind safe dust (no red/green)']].map(([k, l]) => (
           <Row key={k} label={l}><input type="checkbox" className="w-5 h-5 accent-orange-500" checked={!!st[k]} onChange={(e) => set({ [k]: e.target.checked })} /></Row>
         ))}
         <div className="mt-3 flex gap-2 flex-wrap">
-          <button className="hud-btn" onClick={() => ui.set({ showDebug: !showDebug })}>Toggle debug overlay (F3)</button>
+          <button className="hud-btn" onClick={() => ui.set({ showDebug: !showDebug })}>Debug (F3)</button>
+          <button className="hud-btn" onClick={() => game.toggleRefCube()}>1.8m cube (Shift+F3)</button>
+          <button className="hud-btn" onClick={() => game.toggleAudit()}>Geo audit (F4)</button>
           <button className="hud-btn" onClick={() => game.setScreen('reset')}>Wipe progress…</button>
         </div>
       </Frame>
@@ -107,7 +157,7 @@ export function Screens() {
     );
   if (screen === 'stats') {
     const t = stats, mins = Math.floor(t.playTime / 60);
-    const rows = [['Play time', `${mins} min ${Math.floor(t.playTime % 60)} s`], ['Buildings destroyed', t.buildings], ['Vehicles destroyed', t.vehicles], ['Vehicles hijacked', t.hijacked], ['Tools used', t.weapons], ['Pedestrians affected', t.peds], ['Billboards destroyed', t.billboards], ['Bus stops destroyed', t.busstops], ['City resets', t.resets]];
+    const rows = [['Play time', `${mins} min ${Math.floor(t.playTime % 60)} s`], ['Buildings destroyed', t.buildings], ['Bridges collapsed', t.bridges || 0], ['Vehicles destroyed', t.vehicles], ['Vehicles hijacked', t.hijacked], ['Tools used', t.weapons], ['Pedestrians affected', t.peds], ['Billboards destroyed', t.billboards], ['Bus stops destroyed', t.busstops], ['City resets', t.resets]];
     return (
       <Frame title="Statistics" onClose={close}>
         <div className="mb-3 text-center"><div className="text-[10px] uppercase tracking-widest text-slate-400">Estimated monetary damage</div><Money value={t.damage} className="text-4xl font-black text-orange-400" /></div>

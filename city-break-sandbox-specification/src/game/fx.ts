@@ -78,13 +78,15 @@ class Particles {
 
 export const fx: any = {
   hooks: { burn: null, spread: null, crater: null },
-  trauma: 0, rumble: 0, t: 0,
+  trauma: 0, recoil: 0, rumble: 0, t: 0,
   fires: [] as any[],
+  aftermath: [] as any[],
   effects: [] as any[],
   init(scene: THREE.Scene) {
     fx.scene = scene;
     fx.uniforms = { uScale: { value: 800 } };
-    fx.dustP = new Particles(2600, false, fx.uniforms);
+    // 4,800 pooled GPU particles (3,000 dust/smoke/rain + 1,800 additive fire/sparks)
+    fx.dustP = new Particles(3000, false, fx.uniforms);
     fx.glowP = new Particles(1800, true, fx.uniforms);
     scene.add(fx.dustP.points, fx.glowP.points);
     // pooled explosion light (the only extra light)
@@ -134,12 +136,15 @@ export const fx: any = {
   },
   dust(x, y, z, color, n = 8, size = 4, spread = 4, up = 1.5, life = 2.5) {
     n = Math.ceil(n * fx.q()); if (n < 1) return;
+    const wm = G.weatherMods || { dustDragMul: 1, dustLifeMul: 1 };
     const c = fx.palette(color);
+    const drag = 0.9 * wm.dustDragMul;
+    const lMul = wm.dustLifeMul;
     for (let i = 0; i < n; i++) {
       const a = rnd() * 6.283, s = rnd() * spread;
       fx.dustP.spawn(x + (rnd() - 0.5) * size * 0.4, y + rnd() * size * 0.3, z + (rnd() - 0.5) * size * 0.4,
-        Math.cos(a) * s, rnd() * up + 0.3, Math.sin(a) * s, life * (0.6 + rnd() * 0.8), size * (0.6 + rnd() * 0.8),
-        c.r * (0.85 + rnd() * 0.3), c.g * (0.85 + rnd() * 0.3), c.b * (0.85 + rnd() * 0.3), 0.55, 1.6, 0.9, 0);
+        Math.cos(a) * s, rnd() * up + 0.3, Math.sin(a) * s, life * lMul * (0.6 + rnd() * 0.8), size * (0.6 + rnd() * 0.8),
+        c.r * (0.85 + rnd() * 0.3), c.g * (0.85 + rnd() * 0.3), c.b * (0.85 + rnd() * 0.3), 0.55, 1.6, drag, wm.dustDragMul > 1.2 ? -2.2 : 0);
     }
   },
   smoke(x, y, z, n = 3, size = 3, rise = 5, life = 4, dark = 0.25) {
@@ -195,14 +200,32 @@ export const fx: any = {
     }
   },
   screenFlash(a: number) { G.flash = Math.max(G.flash || 0, a); },
-  shake(amount: number) { fx.trauma = Math.min(1, fx.trauma + amount * (G.settings?.reducedMotion ? 0.25 : 1)); },
+  // 3 distinct camera shake curves (Section 6.5): recoil, explosion, rumble
+  shakeRecoil(amount: number) {
+    const rm = G.settings?.reducedMotion ? 0.25 : 1;
+    fx.recoil = Math.min(1, fx.recoil + amount * rm);
+  },
+  shakeExplosion(amount: number) {
+    const rm = G.settings?.reducedMotion ? 0.25 : 1;
+    fx.trauma = Math.min(1, fx.trauma + amount * rm);
+  },
+  shakeRumble(amount: number) {
+    const rm = G.settings?.reducedMotion ? 0.25 : 1;
+    fx.rumble = Math.min(1, Math.max(fx.rumble, amount * rm));
+  },
+  shake(amount: number) { fx.shakeExplosion(amount); },
   shakeAt(x, y, z, power, mass = 1) {
     const f = G.focus; if (!f) return;
     const d = Math.hypot(x - f.x, y - f.y, z - f.z);
-    const a = clamp(power / 600, 0, 1.2) * Math.min(1, 220 / (d + 40) ) * mass;
-    fx.shake(a);
+    const a = clamp(power / 600, 0, 1.2) * Math.min(1, 260 / (d + 40)) * mass;
+    fx.shakeExplosion(a);
   },
-  rumbleAdd(v: number) { fx.rumble = Math.min(1, Math.max(fx.rumble, v)); },
+  rumbleAdd(v: number) { fx.shakeRumble(v); },
+  addAftermath(x: number, z: number, r = 8) {
+    if (fx.aftermath.some((a) => Math.hypot(a.x - x, a.z - z) < 10)) return;
+    if (fx.aftermath.length >= 24) fx.aftermath.shift();
+    fx.aftermath.push({ x, z, r, t: 0, life: 60 + rnd() * 20, acc: 0 });
+  },
   decal(x, z, r) {
     const m = fx.decals[fx.decalI++ % fx.decals.length];
     m.visible = true; m.position.x = x; m.position.z = z; m.scale.setScalar(r); m.rotation.y = rnd() * 6;
@@ -233,7 +256,7 @@ export const fx: any = {
   clearFires() { fx.fires.length = 0; },
   add(effect: any) { fx.effects.push(effect); },
   reset() {
-    fx.fires.length = 0; fx.effects.length = 0; fx.trauma = 0; fx.rumble = 0; fx.lightI = 0;
+    fx.fires.length = 0; fx.aftermath.length = 0; fx.effects.length = 0; fx.trauma = 0; fx.recoil = 0; fx.rumble = 0; fx.lightI = 0;
     fx.dustP.clear(); fx.glowP.clear();
     fx.rings.forEach((r) => (r.visible = false)); fx.domes.forEach((r) => (r.visible = false));
     fx.bolts.forEach((b) => { b.visible = false; b.userData.life = 0; });
@@ -290,29 +313,72 @@ export const fx: any = {
         if (rnd() < 0.5) fx.smoke(f.x, f.y + 2, f.z, 1, 3.5, 6, 5, 0.18);
       }
       if (fx.hooks.burn && pc && pc.state !== 3) fx.hooks.burn(pc, dt);
-      f.spread -= dt;
+      f.spread -= dt * (G.weatherMods?.fireSpreadMul ?? 1);
       if (f.spread <= 0) {
         f.spread = 1.5 + rnd() * 2;
         if (fx.hooks.spread) fx.hooks.spread(f);
       }
     }
+    // persistent aftermath smoke & ember plumes over collapsed ruins
+    const rainQuench = 1 + (G.weatherMods?.rain ?? 0) * 1.8;
+    for (let i = fx.aftermath.length - 1; i >= 0; i--) {
+      const a = fx.aftermath[i];
+      a.t += dt * rainQuench; a.acc += dt;
+      if (a.t > a.life) { fx.aftermath.splice(i, 1); continue; }
+      if (a.acc > 0.35) {
+        a.acc = 0;
+        const fade = 1 - a.t / a.life;
+        if (rnd() < 0.7 * fade) {
+          fx.smoke(a.x + (rnd() - 0.5) * a.r, 0.8, a.z + (rnd() - 0.5) * a.r, 1, 3.2 + fade * 2.5, 4.2, 5.5, 0.22);
+        }
+        if (fade > 0.35 && (G.weatherMods?.rain ?? 0) < 0.5 && rnd() < 0.35) {
+          fx.fire(a.x + (rnd() - 0.5) * a.r * 0.7, 0.6, a.z + (rnd() - 0.5) * a.r * 0.7, 1, 1.5, 3.0, 0.75);
+        }
+      }
+    }
     for (let i = fx.effects.length - 1; i >= 0; i--) if (fx.effects[i].update(dt) === false) fx.effects.splice(i, 1);
-    // trauma decay
-    fx.trauma = Math.max(0, fx.trauma - dt * 1.4);
-    fx.rumble = Math.max(0, fx.rumble - dt * 0.5);
+    // 3 distinct shake envelope decays: recoil (fast snap), explosion (medium punch), rumble (slow seismic)
+    fx.recoil *= Math.exp(-dt * 14.0);
+    if (fx.recoil < 0.001) fx.recoil = 0;
+    fx.trauma = Math.max(0, fx.trauma - dt * 1.55);
+    fx.rumble = Math.max(0, fx.rumble - dt * 0.48);
     if (G.flash > 0.002) G.flash = Math.max(0, G.flash - dt * 1.6);
   },
-  // camera shake offset (impact = noisy, rumble = low-frequency drift)
+  // Pure helper evaluating each of the 3 distinct shake curves (recoil / explosion / rumble)
+  sampleShakeCurve(kind: 'recoil' | 'explosion' | 'rumble', amp: number, t: number, out = new THREE.Vector3()) {
+    if (kind === 'recoil') {
+      // High-frequency crisp upward weapon kick
+      return out.set(Math.sin(t * 53.0) * amp * 0.35, amp * 0.95 * Math.cos(t * 28.0), Math.sin(t * 41.0 + 0.7) * amp * 0.25);
+    }
+    if (kind === 'explosion') {
+      // Squared broadband shockwave impulse
+      const e = amp * amp * 1.7;
+      return out.set(
+        (Math.sin(t * 29.3) * 0.6 + Math.cos(t * 47.1) * 0.4) * e,
+        (Math.cos(t * 23.7) * 0.6 + Math.sin(t * 41.9) * 0.4) * e,
+        (Math.sin(t * 31.1 + 1.4) * 0.6 + Math.cos(t * 51.3) * 0.4) * e,
+      );
+    }
+    // Low-frequency rolling seismic collapse rumble
+    return out.set(
+      Math.sin(t * 6.7) * amp * 0.62,
+      Math.sin(t * 4.9 + 1.1) * amp * 0.48,
+      Math.cos(t * 5.8 + 2.3) * amp * 0.54,
+    );
+  },
   shakeOffset(out: THREE.Vector3) {
     const s = (G.settings?.shake ?? 1) * (G.settings?.reducedMotion ? 0.2 : 1);
-    const tr = fx.trauma * fx.trauma * s;
     const t = fx.t;
+    const rec = fx.recoil * s;
+    const exp = fx.trauma * fx.trauma * 1.7 * s;
+    const rmb = fx.rumble * s;
     out.set(
-      (rnd() - 0.5) * 2 * tr * 1.6 + Math.sin(t * 7.1) * fx.rumble * 0.5 * s,
-      (rnd() - 0.5) * 2 * tr * 1.6 + Math.sin(t * 5.3 + 1) * fx.rumble * 0.5 * s,
-      (rnd() - 0.5) * 2 * tr * 1.6 + Math.sin(t * 6.1 + 2) * fx.rumble * 0.4 * s,
+      Math.sin(t * 53.0) * rec * 0.35 + (Math.sin(t * 29.3) * 0.6 + Math.cos(t * 47.1) * 0.4) * exp + Math.sin(t * 6.7) * rmb * 0.62,
+      rec * 0.95 * Math.cos(t * 28.0) + (Math.cos(t * 23.7) * 0.6 + Math.sin(t * 41.9) * 0.4) * exp + Math.sin(t * 4.9 + 1.1) * rmb * 0.48,
+      Math.sin(t * 41.0 + 0.7) * rec * 0.25 + (Math.sin(t * 31.1 + 1.4) * 0.6 + Math.cos(t * 51.3) * 0.4) * exp + Math.cos(t * 5.8 + 2.3) * rmb * 0.54,
     );
     return out;
   },
+  poolCapacity() { return fx.dustP.max + fx.glowP.max; },
   count() { return fx.dustP.alive + fx.glowP.alive; },
 };

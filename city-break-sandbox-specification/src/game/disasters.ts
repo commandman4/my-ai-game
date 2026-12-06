@@ -2,6 +2,7 @@
 // Natural disasters: sustained behaviours that you invoke but cannot aim.
 import * as THREE from 'three';
 import { rnd, rr, bus, clamp, phys } from './core';
+import { CG_WORLD } from './groups';
 import { fx } from './fx';
 import { audio } from './audio';
 import { boom, damagePiece, quakeTick, ignite, dynamicInRadius } from './destruct';
@@ -39,7 +40,7 @@ export const disasters: any = {
     let col = null;
     if (phys.world && phys.R?.ColliderDesc?.cone) {
       col = phys.world.createCollider(
-        phys.R.ColliderDesc.cone(h * 0.5, rad).setTranslation(pt.x, 10 * m, pt.z).setFriction(0.9)
+        phys.R.ColliderDesc.cone(h * 0.5, rad).setTranslation(pt.x, 10 * m, pt.z).setFriction(0.9).setCollisionGroups(CG_WORLD)
       );
     }
     boom(pt.x, 1, pt.z, 18 * m, 260 * m, { src: 'volcano', noMark: true, vertical: true });
@@ -51,9 +52,9 @@ export const disasters: any = {
     audio.whoosh(6, 200, 0.4); bus.emit('storm', { x: pt.x, z: pt.z });
   },
   start_tsunami(pt, m) {
-    const wave = new THREE.Mesh(new THREE.BoxGeometry(700, 1, 16), new THREE.MeshStandardMaterial({ color: 0x2f86b8, transparent: true, opacity: 0.8, roughness: 0.2 }));
-    wave.position.set(0, 0, -330); disasters.scene.add(wave);
-    list.push({ kind: 'tsunami', t: 0, life: 24, m, z: -330, wave, pAcc: 0 });
+    const wave = new THREE.Mesh(new THREE.BoxGeometry(1900, 1, 20), new THREE.MeshStandardMaterial({ color: 0x2f86b8, transparent: true, opacity: 0.8, roughness: 0.2 }));
+    wave.position.set(0, 0, -930); disasters.scene.add(wave);
+    list.push({ kind: 'tsunami', t: 0, life: 36, m, z: -930, wave, pAcc: 0 });
     audio.whoosh(12, 90, 0.8); bus.emit('tsunami', {});
   },
   update(dt: number) {
@@ -83,8 +84,8 @@ export const disasters: any = {
     }
   },
   u_tornado(d, dt) {
-    d.a += rr(-1, 1) * dt * 0.8; d.x += Math.cos(d.a) * 10 * dt; d.z += Math.sin(d.a) * 10 * dt;
-    d.x = clamp(d.x, -290, 290); d.z = clamp(d.z, -290, 290);
+    d.a += rr(-1, 1) * dt * 0.8; d.x += Math.cos(d.a) * 14 * dt; d.z += Math.sin(d.a) * 14 * dt;
+    d.x = clamp(d.x, -860, 860); d.z = clamp(d.z, -860, 860);
     d.spin += dt * 6;
     const R = 18 * d.m;
     // visible funnel (dt-paced & scaled by fx.q())
@@ -167,8 +168,8 @@ export const disasters: any = {
     return erupting || d.bombs.length > 0;
   },
   u_storm(d, dt) {
-    d.a += dt * 0.3; d.x += Math.cos(d.a) * 6 * dt; d.z += Math.sin(d.a) * 6 * dt;
-    d.x = clamp(d.x, -280, 280); d.z = clamp(d.z, -280, 280);
+    d.a += dt * 0.3; d.x += Math.cos(d.a) * 10 * dt; d.z += Math.sin(d.a) * 10 * dt;
+    d.x = clamp(d.x, -850, 850); d.z = clamp(d.z, -850, 850);
     const R = 80 * d.m;
     d.pAcc += dt;
     if (d.pAcc >= 1 / 30) {
@@ -195,21 +196,21 @@ export const disasters: any = {
     }
   },
   u_tsunami(d, dt) {
-    d.z += 30 * dt;
+    d.z += 52 * dt;
     const waveH = 12 * d.m;
     d.wave.position.z = d.z; d.wave.scale.y = waveH; d.wave.position.y = waveH * 0.5 - 2;
     d.wave.material.opacity = 0.75;
     d.pAcc += dt;
     if (d.pAcc >= 1 / 45) {
       d.pAcc = Math.min(d.pAcc - 1 / 45, 1 / 30);
-      const count = Math.ceil(6 * fx.q());
-      for (let i = 0; i < count; i++) fx.dustP.spawn(rr(-300, 300), waveH, d.z + rr(-6, 6), 0, 2, 12, 2, 7, 0.9, 0.95, 1, 0.5, 1, 0.5, 0);
+      const count = Math.ceil(10 * fx.q());
+      for (let i = 0; i < count; i++) fx.dustP.spawn(rr(-860, 860), waveH, d.z + rr(-6, 6), 0, 2, 14, 2, 9, 0.9, 0.95, 1, 0.5, 1, 0.5, 0);
     }
     fx.rumbleAdd(0.5);
-    const R = 20, maxY = 14 * d.m;
+    const R = 24, maxY = 14 * d.m;
     _seenPiece.clear();
     _seenBody.clear();
-    for (let x = -290; x <= 290; x += 36) {
+    for (let x = -860; x <= 860; x += 64) {
       queryStanding(x, Math.min(8, maxY * 0.4), d.z, R, (p) => {
         if (_seenPiece.has(p) || p.cy - p.hy > maxY) return;
         _seenPiece.add(p);
@@ -221,7 +222,7 @@ export const disasters: any = {
         const m = body.mass(), t = body.translation();
         if (t.y > maxY) return;
         body.applyImpulse({ x: 0, y: m * 6 * dt, z: m * 55 * dt }, true);
-        if (t.z > 320) { const pc = phys.colliderToPiece.get(col.handle); if (pc) cullPiece(pc); }
+        if (t.z > 920) { const pc = phys.colliderToPiece.get(col.handle); if (pc) cullPiece(pc); }
       });
     }
     for (const v of vehicles.list) if (v.state !== 'dead' && !v.air && Math.abs(v.pos.z - d.z) < 14) {
@@ -229,7 +230,7 @@ export const disasters: any = {
       if (v.body && v.bodyType === 'dyn') v.body.applyImpulse({ x: 0, y: v.body.mass() * 8 * dt, z: v.body.mass() * 60 * dt }, true);
       vehicles.hurt(v, 25 * dt, 'tsunami');
     }
-    if (d.z > 330) return false;
+    if (d.z > 930) return false;
   },
   reset() {
     for (const d of list) disasters.end(d);

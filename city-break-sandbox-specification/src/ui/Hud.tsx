@@ -86,6 +86,8 @@ export function Panel() {
           <div className="flex justify-between text-[10px] text-slate-400"><span>0.5x</span><span>1.0x</span><span>2.0x</span></div>
           {tool.id === 'laser' && <div className="text-[11px] text-slate-300 mt-1">Hold and drag across the city.</div>}
           {(tool.id === 'tnt' || tool.id === 'c4') && <div className="text-[11px] text-slate-300 mt-1">Press G (or DETONATE) to fire all charges.</div>}
+          {tool.id === 'reverser' && <div className="text-[11px] text-cyan-300 mt-1">Click anywhere to rewind the last destructive action (up to 3 snapshots).</div>}
+          {tool.id === 'tesla' && <div className="text-[11px] text-sky-300 mt-1">Tip: Switch weather to Rain or Storm (U) to supercharge chain range & arcs!</div>}
         </div>
       )}
     </>
@@ -99,24 +101,57 @@ export function TopBar() {
   const sessionVehicles = useUI((s) => s.sessionVehicles);
   const slowmo = useUI((s) => s.slowmo);
   const c4 = useUI((s) => s.c4);
+  const tod = useUI((s) => s.settings.tod || 'noon');
+  const weather = useUI((s) => s.settings.weather || 'clear');
+  const bridges = useUI((s) => s.bridgesIntact ?? 7);
+  const respStage = useUI((s) => s.responderStage || 0);
+  const snapshots = useUI((s) => s.snapshots || 0);
+  const ch = useUI((s) => s.challenge);
+  const todLabel = tod === 'dawn' ? 'Dawn' : tod === 'dusk' ? 'Dusk' : 'Noon';
+  const wxLabel = weather === 'storm' ? 'Storm' : weather === 'rain' ? 'Rain' : 'Clear';
   return (
-    <div className="fixed left-2 right-2 top-2 z-20 flex items-start gap-2 pointer-events-none flex-wrap">
-      <div className="glass rounded-xl px-3 sm:px-4 py-2 pointer-events-none">
-        <div className="text-[10px] uppercase tracking-widest text-slate-400">Estimated damage</div>
-        <Money value={damage} className="text-2xl sm:text-3xl font-black text-orange-400 tabular-nums leading-none" />
-        <div className="text-[11px] text-slate-300 mt-1 tabular-nums">This session <Money value={sessionDamage} /> · {sessionBuildings} buildings · {sessionVehicles} vehicles</div>
+    <>
+      <div className="fixed left-2 right-2 top-2 z-20 flex items-start gap-2 pointer-events-none flex-wrap">
+        <div className="glass rounded-xl px-3 sm:px-4 py-2 pointer-events-none">
+          <div className="text-[10px] uppercase tracking-widest text-slate-400">Estimated damage · 3.24 km²</div>
+          <Money value={damage} className="text-2xl sm:text-3xl font-black text-orange-400 tabular-nums leading-none" />
+          <div className="text-[11px] text-slate-300 mt-1 tabular-nums">
+            Session <Money value={sessionDamage} /> · {sessionBuildings} bldgs · {sessionVehicles} veh · {bridges}/7 bridges
+            {respStage > 0 && <span className="text-amber-300 ml-1.5">· Alert {respStage}</span>}
+          </div>
+        </div>
+        <div className="flex gap-1.5 sm:gap-2 pointer-events-auto flex-wrap">
+          <button className="hud-btn" onClick={() => game.reset()} title="Reset city (Backspace)">Reset</button>
+          <button className={'hud-btn ' + (slowmo ? 'on' : '')} onClick={() => game.toggleSlow()} title="Slow motion (Z)">Slow-mo</button>
+          <button className="hud-btn" onClick={() => game.cycleTod()} title="Cycle Dawn / Noon / Dusk (V)">{todLabel}</button>
+          <button className={'hud-btn ' + (weather !== 'clear' ? 'on' : '')} onClick={() => game.cycleWeather()} title="Cycle Clear / Rain / Storm (U) — Rain boosts Tesla!">{wxLabel}</button>
+          {c4 > 0 && <button className="hud-btn on" onClick={() => game.detonate()}>Detonate ({c4})</button>}
+          {snapshots > 0 && <button className="hud-btn" onClick={() => game.selectTool('reverser')} title="Rewind last destruction snapshot">Undo ({snapshots})</button>}
+          <button className={'hud-btn ' + (ch ? 'on' : '')} onClick={() => game.setScreen('challenges')}>Challenges</button>
+          <button className="hud-btn" onClick={() => game.setScreen('stats')}>Stats</button>
+          <button className="hud-btn" onClick={() => game.setScreen('achievements')}>Awards</button>
+          <button className="hud-btn" onClick={() => game.setScreen('pause')}>Menu</button>
+        </div>
       </div>
-      <div className="flex gap-1.5 sm:gap-2 pointer-events-auto flex-wrap">
-        <button className="hud-btn" onClick={() => game.reset()} title="Reset city (Backspace)">Reset</button>
-        <button className={'hud-btn ' + (slowmo ? 'on' : '')} onClick={() => game.toggleSlow()} title="Slow motion (Z)">Slow-mo</button>
-        <button className="hud-btn" onClick={() => { game.cam.cinematic(); game.sunGoal = 0.3; }} title="Cinematic wide view (C)">Wide</button>
-        <button className="hud-btn" onClick={() => { game.sunGoal = game.sunGoal < 0.5 ? 0.82 : 0.3; }} title="Toggle low sun (V)">Sun</button>
-        {c4 > 0 && <button className="hud-btn on" onClick={() => game.detonate()}>Detonate ({c4})</button>}
-        <button className="hud-btn" onClick={() => game.setScreen('stats')}>Stats</button>
-        <button className="hud-btn" onClick={() => game.setScreen('achievements')}>Awards</button>
-        <button className="hud-btn" onClick={() => game.setScreen('pause')}>Menu</button>
-      </div>
-    </div>
+      {ch && (
+        <div className="fixed top-[84px] left-1/2 -translate-x-1/2 z-20 glass rounded-xl px-4 py-2 min-w-[260px] max-w-[92vw] text-center pointer-events-auto">
+          <div className="flex items-center justify-between gap-3 text-xs">
+            <span className="font-bold text-orange-300 uppercase tracking-wider">{ch.title}</span>
+            <span className="tabular-nums font-bold">
+              {ch.status === 'won' ? 'COMPLETE!' : ch.status === 'lost' ? 'TIME UP' : `${Math.ceil(ch.left)}s`}
+            </span>
+          </div>
+          <div className="text-[11px] text-slate-300 mt-0.5">{ch.progress}/{ch.target} ({ch.goalLabel})</div>
+          <div className="w-full h-1.5 bg-white/10 rounded overflow-hidden mt-1">
+            <div className="h-full bg-orange-400 transition-all" style={{ width: `${Math.min(100, (ch.progress / Math.max(1, ch.target)) * 100)}%` }} />
+          </div>
+          <div className="flex gap-2 justify-center mt-1.5">
+            {ch.status !== 'running' && <button className="hud-btn on text-[11px] py-0.5 px-2" onClick={() => game.startChallenge(ch.id)}>Retry</button>}
+            <button className="hud-btn text-[11px] py-0.5 px-2" onClick={() => game.stopChallenge()}>Exit</button>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -172,13 +207,18 @@ export function VehicleHud() {
 export function Debug() {
   const showDebug = useUI((s) => s.showDebug);
   const p = useUI((s) => s.perf);
+  const resp = useUI((s) => s.responderStage || 0);
+  const locked = useUI((s) => !!s.spectacleLocked);
+  const auditOn = useUI((s) => !!s.auditOn);
+  const offenders = useUI((s) => s.auditOffenders || 0);
   if (!showDebug) return null;
   return (
     <div className="fixed left-2 top-28 z-30 glass rounded-lg px-3 py-2 text-[11px] leading-tight tabular-nums pointer-events-none">
       <div>fps {p.fps.toFixed(0)} · {p.ms.toFixed(1)} ms · tier {p.tier}</div>
       <div>bodies {p.bodies} · awake {p.active} · phys {p.physMs.toFixed(2)} ms</div>
-      <div>calls {p.calls} · tris {(p.tris / 1000).toFixed(0)}k · particles {p.particles}</div>
-      <div>heap {p.mem.toFixed(0)} MB</div>
+      <div>lod0 {p.lod0 ?? 0}/{p.lodTotal ?? 0} · calls {p.calls} · tris {(p.tris / 1000).toFixed(0)}k</div>
+      <div>particles {p.particles} · alert {resp}{locked ? ' (LOCKED)' : ''} · heap {p.mem.toFixed(0)} MB</div>
+      {auditOn && <div className="text-cyan-300">F4 audit: {offenders} offenders</div>}
     </div>
   );
 }

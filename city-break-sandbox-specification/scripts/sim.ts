@@ -17,14 +17,14 @@ import { initDestruct, boom, updateDestruct, resetDestruct } from '../src/game/d
   const baseBodies = phys.world.bodies.len();
   const baseCols = phys.world.colliders.len();
   console.log('build ms', (performance.now() - t0).toFixed(0), 'pieces', W.pieces.length, 'buildings', W.buildings.length, 'colliders', baseCols);
-  assert.ok(W.pieces.length > 5000, 'expected >5000 generated pieces');
-  assert.ok(W.buildings.length > 100, 'expected >100 generated buildings');
-  assert.ok(baseCols > W.pieces.length, 'expected static colliders for every standing piece plus ground');
+  assert.ok(W.pieces.length > 10000, 'expected >10000 generated pieces in 3.24 km^2 world');
+  assert.ok(W.buildings.length > 500, 'expected >500 generated buildings');
+  assert.ok(baseCols >= W.activeStatic && W.activeStatic > 0, 'expected streamed static colliders for promoted LOD0 buildings plus ground');
 
   const by: Record<string, number> = {};
   for (const b of W.buildings) by[b.district] = (by[b.district] || 0) + b.pieces.length;
   console.log(by);
-  for (const d of ['downtown', 'harbour', 'old', 'industrial']) {
+  for (const d of ['downtown', 'spire', 'harbour', 'old', 'industrial', 'residential', 'airport', 'riverford']) {
     assert.ok((by[d] || 0) > 100, `district ${d} missing pieces`);
   }
 

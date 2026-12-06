@@ -1,17 +1,26 @@
 // @ts-nocheck
-// Pieces: the single instanced "building material" system. Standing pieces are static colliders (no body);
-// bodies are created lazily when a piece first has to move. Settled debris sleeps and is culled at the budget.
+// Pieces: instanced building material system w/ world-space triplanar PBR,
+// 2-tier LOD0/LOD1 hysteresis streaming, lazy dynamic bodies, and 3-deep snapshot rewind.
 import * as THREE from 'three';
 import { G, phys, genRng, _v1, _q1, _m1, _s1, _c1, clamp } from './core';
-import { MATERIALS, WORLD } from './config';
+import { CG_WORLD, CG_DEBRIS } from './groups';
+import { MATERIALS, WORLD, SCALE_TABLE } from './config';
+import { getTexturePack, MAT_LAYER, TILE_METRES } from './textures';
 import { fx } from './fx';
 import { addDamage } from './stats';
 import { audio } from './audio';
 
 export const W: any = {
   pieces: [], buildings: [], dynOrder: [], compounds: [], grid: new Map(),
-  boxMesh: null, cylMesh: null, dirtyM: false, dirtyC: false, puff: 0, awake: 0, dynCount: 0, frame: 0,
+  boxMesh: null, cylMesh: null, lodMesh: null,
+  dirtyM: false, dirtyC: false, dirtyLod: false,
+  puff: 0, awake: 0, dynCount: 0, activeStatic: 0, promotedCount: 0, frame: 0,
   stamp: 1, onFast: null, onBreak: null, resetting: false,
+  streamCursor: 0, streamOps: 0, streamPromotes: 0, streamDemotes: 0,
+  uniforms: { uRain: { value: 0 }, uTileScale: { value: 1 / TILE_METRES } },
+  snapshots: [] as any[],
+  maxSnapshots: 3,
+  texPack: null as any,
 };
 
 export function addBuilding(o: any) {
@@ -19,7 +28,14 @@ export function addBuilding(o: any) {
     id: W.buildings.length, name: o.name || 'Building', district: o.district, kind: o.kind || 'building',
     L: o.L ?? 2, rigid: !!o.rigid, value: o.value || 0, landmark: !!o.landmark, pieces: [], standing: 0,
     destroyed: false, cx: o.cx || 0, cz: o.cz || 0, top: 0, srcs: new Set(), sliced: -99, lastX: 0, lastZ: 0,
-    timers: 0, tip: o.tip ?? 1, dirty: false, fallen: 0, passFrac: 0, roadId: -1, ...o.extra,
+    timers: 0, tip: o.tip ?? 1, dirty: false, fallen: 0, passFrac: 0, roadId: -1,
+    lod: 1, // 0 = full destructible pieces + colliders, 1 = lightweight proxy box
+    lodIdx: -1,
+    minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity, minZ: Infinity, maxZ: -Infinity,
+    avgR: 0.6, avgG: 0.6, avgB: 0.6,
+    alwaysLod0: !!(o.landmark || o.kind === 'bridge' || o.alwaysLod0),
+    bridgeId: o.bridgeId ?? -1,
+    ...(o.extra || {}),
   };
   W.buildings.push(b);
   return b;
@@ -29,18 +45,26 @@ export function addPiece(b: any, shape: number, cx, cy, cz, hx, hy, hz, matKey: 
   const mat = MATERIALS[matKey];
   const vol = shape === 0 ? 8 * hx * hy * hz : Math.PI * hx * hx * 2 * hy;
   const col = new THREE.Color(color || mat.color);
-  const j = 0.9 + genRng() * 0.2; col.multiplyScalar(j);
+  const j = 0.92 + genRng() * 0.16; col.multiplyScalar(j);
+  const indestructible = !!(b.landmark || o.indestructible);
   const p: any = {
-    id: W.pieces.length, li: b.pieces.length, b, floor: o.floor || 0, shape, cx, cy, cz, hx, hy, hz, mat: matKey, state: 0, dmg: 0,
-    tough: b.landmark ? Infinity : (o.tough ?? mat.tough) * clamp(Math.cbrt(vol) / 2, 0.6, 2.2),
+    id: W.pieces.length, li: b.pieces.length, b, floor: o.floor || 0, shape, cx, cy, cz, hx, hy, hz, mat: matKey,
+    matLayer: MAT_LAYER[matKey] ?? 0,
+    state: 0, demoted: false, dmg: 0, indestructible,
+    tough: indestructible ? Infinity : (o.tough ?? mat.tough) * clamp(Math.cbrt(vol) / 2, 0.6, 2.2),
     mass: mat.density * vol, value: 0, body: null, collider: null, comp: null, lx: 0, ly: 0, lz: 0,
     r: col.r, g: col.g, bl: col.b, style: o.style || 0, kind: o.kind || '', electronic: !!o.electronic,
     flam: o.flam ?? (matKey === 'wood' || matKey === 'leaf' ? 1 : matKey === 'brick' ? 0.25 : 0),
-    up: [], side: [], root: cy - hy < 0.3, inst: 0, mesh: null, counted: false, t0: 0, prevSp: 0, hitCd: 0, synced: true,
+    up: [], side: [],
+    root: o.root !== undefined ? !!o.root : (cy - hy < 0.3 && cy - hy > -0.35),
+    inst: 0, mesh: null, counted: false, t0: 0, prevSp: 0, hitCd: 0, synced: true,
     conductive: !!o.conductive || matKey === 'steel', lit: !!o.lit,
   };
   b.pieces.push(p); W.pieces.push(p);
   b.top = Math.max(b.top, cy + hy);
+  b.minX = Math.min(b.minX, cx - hx); b.maxX = Math.max(b.maxX, cx + hx);
+  b.minY = Math.min(b.minY, cy - hy); b.maxY = Math.max(b.maxY, cy + hy);
+  b.minZ = Math.min(b.minZ, cz - hz); b.maxZ = Math.max(b.maxZ, cz + hz);
   return p;
 }
 
@@ -59,8 +83,8 @@ function buildAdjacency(b: any) {
   }
 }
 
-const GRID_LIM = 180;
-const cellKey = (ix: number, iz: number) => (ix + 200) * 512 + (iz + 200);
+const GRID_LIM = 220;
+const cellKey = (ix: number, iz: number) => (ix + 256) * 1024 + (iz + 256);
 function gridInsert(p: any) {
   const C = WORLD.cell;
   const x0 = Math.max(-GRID_LIM, Math.floor((p.cx - p.hx) / C)), x1 = Math.min(GRID_LIM, Math.floor((p.cx + p.hx) / C));
@@ -72,7 +96,7 @@ function gridInsert(p: any) {
   }
 }
 
-// query standing pieces within r of a point (distance to AABB). cb(piece, distance)
+// Query standing pieces within r of a point (distance to AABB). Auto-promotes LOD1 buildings if touched.
 export function queryStanding(x: number, y: number, z: number, r: number, cb: (p: any, d: number) => void) {
   if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || r < 0) return;
   const C = WORLD.cell, st = ++W.stamp;
@@ -89,82 +113,343 @@ export function queryStanding(x: number, y: number, z: number, r: number, cb: (p
       p.stamp = st;
       const dx = Math.max(Math.abs(x - p.cx) - p.hx, 0), dy = Math.max(Math.abs(y - p.cy) - p.hy, 0), dz = Math.max(Math.abs(z - p.cz) - p.hz, 0);
       const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-      if (d <= r) cb(p, d);
+      if (d <= r) {
+        if (p.b.lod === 1) promoteBuilding(p.b);
+        cb(p, d);
+      }
     }
   }
 }
 
-const shaderPatch = (shader: any) => {
-  shader.vertexShader = shader.vertexShader
-    .replace('#include <common>', `#include <common>
-attribute float aStyle; varying vec3 vP; varying vec3 vS; varying float vSt; varying vec3 vNn;`)
-    .replace('#include <begin_vertex>', `#include <begin_vertex>
+// World-space triplanar PBR shader (k = 6, skip axis weights < 0.05, Sobel normal + roughness + grime + windows)
+function makeShaderPatch(pack: any) {
+  return (shader: any) => {
+    shader.uniforms.uAlbedoArr = { value: pack.albedoArray };
+    shader.uniforms.uNormalArr = { value: pack.normalArray };
+    shader.uniforms.uRoughArr  = { value: pack.roughArray };
+    shader.uniforms.uTileScale = W.uniforms.uTileScale;
+    shader.uniforms.uRain      = W.uniforms.uRain;
+
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>
+attribute float aStyle;
+attribute float aMat;
+attribute vec3 aRestPos;
+varying vec3 vP;
+varying vec3 vS;
+varying vec3 vTriPos;
+varying vec3 vTriNorm;
+varying vec3 vMeta;
+varying vec3 vRx;
+varying vec3 vRy;`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
 vP = position + 0.5;
 #ifdef USE_INSTANCING
-vS = vec3(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz), length(instanceMatrix[2].xyz));
+  vec3 c0 = instanceMatrix[0].xyz;
+  vec3 c1 = instanceMatrix[1].xyz;
+  vec3 c2 = instanceMatrix[2].xyz;
+  vS = vec3(length(c0), length(c1), length(c2));
+  vRx = vS.x > 1e-4 ? c0 / vS.x : vec3(1.0, 0.0, 0.0);
+  vRy = vS.y > 1e-4 ? c1 / vS.y : vec3(0.0, 1.0, 0.0);
+  vec4 cbWp = modelMatrix * instanceMatrix * vec4(transformed, 1.0);
 #else
-vS = vec3(1.0);
+  vS = vec3(1.0);
+  vRx = vec3(1.0, 0.0, 0.0);
+  vRy = vec3(0.0, 1.0, 0.0);
+  vec4 cbWp = modelMatrix * vec4(transformed, 1.0);
 #endif
-vSt = aStyle; vNn = normal;`);
-  shader.fragmentShader = shader.fragmentShader
-    .replace('#include <common>', `#include <common>
-varying vec3 vP; varying vec3 vS; varying float vSt; varying vec3 vNn;`)
-    .replace('#include <color_fragment>', `#include <color_fragment>
+vTriPos = position * vS + aRestPos;
+vTriNorm = normal;
+vMeta = vec3(aStyle, aMat, cbWp.y);`);
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+uniform sampler2DArray uAlbedoArr;
+uniform sampler2DArray uNormalArr;
+uniform sampler2DArray uRoughArr;
+uniform float uTileScale;
+uniform float uRain;
+varying vec3 vP;
+varying vec3 vS;
+varying vec3 vTriPos;
+varying vec3 vTriNorm;
+varying vec3 vMeta;
+varying vec3 vRx;
+varying vec3 vRy;`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+float cbWin = 0.0;
+float cbRough = 0.82;
+vec3 cbTriN = vec3(0.0);
 {
-  float win = 0.0;
+  float layer = floor(vMeta.y + 0.5);
+  vec3 tw = pow(max(abs(vTriNorm), vec3(0.0)), vec3(6.0));
+  tw /= max(tw.x + tw.y + tw.z, 1e-4);
+  vec3 tp = vTriPos * uTileScale;
+  vec3 alb = vec3(0.0);
+  float rgh = 0.0;
+  vec3 nAccum = vec3(0.0);
+  if (tw.x > 0.05) {
+    vec2 uvx = tp.zy;
+    alb += texture(uAlbedoArr, vec3(uvx, layer)).rgb * tw.x;
+    rgh += texture(uRoughArr,  vec3(uvx, layer)).g * tw.x;
+    vec3 tn = texture(uNormalArr, vec3(uvx, layer)).xyz * 2.0 - 1.0;
+    float sx = vTriNorm.x >= 0.0 ? 1.0 : -1.0;
+    nAccum += vec3(sx * tn.z, tn.y, tn.x) * tw.x;
+  }
+  if (tw.y > 0.05) {
+    vec2 uvy = tp.xz;
+    alb += texture(uAlbedoArr, vec3(uvy, layer)).rgb * tw.y;
+    rgh += texture(uRoughArr,  vec3(uvy, layer)).g * tw.y;
+    vec3 tn = texture(uNormalArr, vec3(uvy, layer)).xyz * 2.0 - 1.0;
+    float sy = vTriNorm.y >= 0.0 ? 1.0 : -1.0;
+    nAccum += vec3(tn.x, sy * tn.z, tn.y) * tw.y;
+  }
+  if (tw.z > 0.05) {
+    vec2 uvz = tp.xy;
+    alb += texture(uAlbedoArr, vec3(uvz, layer)).rgb * tw.z;
+    rgh += texture(uRoughArr,  vec3(uvz, layer)).g * tw.z;
+    vec3 tn = texture(uNormalArr, vec3(uvz, layer)).xyz * 2.0 - 1.0;
+    float sz = vTriNorm.z >= 0.0 ? 1.0 : -1.0;
+    nAccum += vec3(tn.x, tn.y, sz * tn.z) * tw.z;
+  }
+  cbRough = rgh;
+  cbTriN = length(nAccum) > 1e-4 ? normalize(nAccum) : normalize(vTriNorm);
+  diffuseColor.rgb *= mix(vec3(1.0), alb * 1.12, 0.85);
+
+  float st = vMeta.x;
   float fv = vP.y;
-  float ax = abs(vNn.x), az = abs(vNn.z);
-  if (vSt > 0.5 && (ax > 0.5 || az > 0.5) && vS.y > 1.6) {
+  float ax = abs(vTriNorm.x), az = abs(vTriNorm.z);
+  if (st > 0.5 && (ax > 0.5 || az > 0.5) && vS.y > 1.6) {
     float u = ax > 0.5 ? vP.z : vP.x;
     float su = ax > 0.5 ? vS.z : vS.x;
     float cols = max(1.0, floor(su / 1.7 + 0.5));
     float rows = max(1.0, floor(vS.y / 3.2 + 0.5));
     float fu = fract(u * cols);
     fv = fract(vP.y * rows);
-    float lo = vSt > 1.5 ? 0.2 : 0.05;
+    float lo = st > 1.5 ? 0.2 : 0.06;
     float mu = step(lo, fu) * step(fu, 1.0 - lo);
-    float mv = step(vSt > 1.5 ? 0.3 : 0.08, fv) * step(fv, vSt > 1.5 ? 0.78 : 0.94);
-    win = mu * mv;
+    float mv = step(st > 1.5 ? 0.3 : 0.09, fv) * step(fv, st > 1.5 ? 0.78 : 0.93);
+    cbWin = mu * mv;
   }
-  vec3 wc = vSt > 1.5 ? vec3(0.05, 0.07, 0.1) : vec3(0.24, 0.5, 0.66) * (0.7 + 0.5 * fv);
-  diffuseColor.rgb = mix(diffuseColor.rgb, wc, win * 0.88);
-}`);
-};
+  vec3 wc = st > 1.5 ? vec3(0.06, 0.09, 0.13) : vec3(0.24, 0.50, 0.68) * (0.72 + 0.48 * fv);
+  diffuseColor.rgb = mix(diffuseColor.rgb, wc, cbWin * 0.86);
 
-export function finalize() {
-  const boxes = W.pieces.filter((p: any) => p.shape === 0), cyls = W.pieces.filter((p: any) => p.shape === 1);
-  const mk = (geo: THREE.BufferGeometry, n: number, list: any[]) => {
-    const style = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(1, n)), 1);
+  // Vertical ground-level grime / weathering gradient (0..6 m)
+  float grime = mix(0.76, 1.0, smoothstep(0.0, 6.0, vMeta.z));
+  // Subtle height sky-bounce brightening on tall towers
+  float skyLift = mix(1.0, 1.07, smoothstep(20.0, 120.0, vMeta.z));
+  // Rain wetness darkening
+  float wet = mix(1.0, 0.80, uRain * 0.7);
+  diffuseColor.rgb *= grime * skyLift * wet;
+}`)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+roughnessFactor = clamp(mix(cbRough, 0.14, cbWin) * mix(1.0, 0.42, uRain), 0.08, 0.98);`)
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+{
+  vec3 rz = cross(vRx, vRy);
+  vec3 wn = normalize(vRx * cbTriN.x + vRy * cbTriN.y + rz * cbTriN.z);
+  vec3 vn = normalize((viewMatrix * vec4(wn, 0.0)).xyz);
+  normal = normalize(mix(normal, vn, (1.0 - cbWin * 0.85) * 0.65));
+}`);
+  };
+}
+
+function writeLodMatrix(b: any, show: boolean) {
+  if (!W.lodMesh || b.lodIdx < 0) return;
+  if (!show || !Number.isFinite(b.minX)) {
+    _m1.makeScale(0, 0, 0);
+  } else {
+    const sx = Math.max(0.2, b.maxX - b.minX);
+    const sy = Math.max(0.2, b.maxY - b.minY);
+    const sz = Math.max(0.2, b.maxZ - b.minZ);
+    _v1.set((b.minX + b.maxX) * 0.5, (b.minY + b.maxY) * 0.5, (b.minZ + b.maxZ) * 0.5);
+    _q1.identity();
+    _s1.set(sx, sy, sz);
+    _m1.compose(_v1, _q1, _s1);
+  }
+  W.lodMesh.setMatrixAt(b.lodIdx, _m1);
+  W.dirtyLod = true;
+}
+
+export function promoteBuilding(b: any) {
+  if (b.lod === 0) return false;
+  b.lod = 0;
+  for (const p of b.pieces) {
+    if (p.state === 0) {
+      p.demoted = false;
+      if (!p.collider) makeStaticCollider(p);
+      writeStatic(p);
+    }
+  }
+  writeLodMatrix(b, false);
+  W.promotedCount++;
+  W.streamPromotes++;
+  W.dirtyM = W.dirtyC = true;
+  return true;
+}
+
+export function demoteBuilding(b: any) {
+  if (b.lod === 1 || b.alwaysLod0 || b.fallen > 0 || b.destroyed) return false;
+  for (const p of b.pieces) {
+    if (p.state !== 0 || p.dmg > 0.01) return false;
+  }
+  b.lod = 1;
+  for (const p of b.pieces) {
+    p.demoted = true;
+    if (p.collider) {
+      phys.colliderToPiece.delete(p.collider.handle);
+      phys.world.removeCollider(p.collider, false);
+      p.collider = null;
+      W.activeStatic--;
+    }
+    hidePiece(p);
+  }
+  writeLodMatrix(b, true);
+  W.promotedCount--;
+  W.streamDemotes++;
+  W.dirtyM = true;
+  return true;
+}
+
+/**
+ * Hysteresis building streamer (LOD0 <-> LOD1) around (fx, fz).
+ * Never regenerates geometry; strictly promotes/demotes pre-built building data.
+ */
+export function streamBuildings(
+  fx_: number,
+  fz_: number,
+  maxOps = WORLD.stream.maxOpsPerFrame,
+  promoteDist = WORLD.stream.promoteDist,
+  demoteDist = WORLD.stream.demoteDist,
+) {
+  const B = W.buildings;
+  const n = B.length;
+  if (n === 0) return 0;
+  const p2 = promoteDist * promoteDist;
+  const d2 = demoteDist * demoteDist;
+  let ops = 0;
+  const fullPass = !Number.isFinite(maxOps) || maxOps >= n;
+  const checkLimit = fullPass ? n : Math.min(n, Math.max(96, maxOps * 10));
+  let idx = fullPass ? 0 : (W.streamCursor % n);
+  for (let s = 0; s < checkLimit && ops < maxOps; s++) {
+    const b = B[idx];
+    idx = (idx + 1) % n;
+    if (b.pieces.length === 0) continue;
+    const dx = b.cx - fx_, dz = b.cz - fz_;
+    const dist2 = dx * dx + dz * dz;
+    if (b.lod === 1) {
+      if (b.alwaysLod0 || dist2 <= p2) {
+        if (promoteBuilding(b)) ops++;
+      }
+    } else if (!b.alwaysLod0 && b.fallen === 0 && !b.destroyed && dist2 >= d2) {
+      if (demoteBuilding(b)) ops++;
+    }
+  }
+  W.streamCursor = fullPass ? 0 : idx;
+  W.streamOps = ops;
+  if (W.dirtyLod && W.lodMesh) { W.lodMesh.instanceMatrix.needsUpdate = true; W.dirtyLod = false; }
+  if (W.dirtyM && W.boxMesh) { W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true; W.dirtyM = false; }
+  if (W.dirtyC && W.boxMesh) {
+    if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
+    if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
+    W.dirtyC = false;
+  }
+  return ops;
+}
+
+export function promoteAll() {
+  for (const b of W.buildings) if (b.lod === 1) promoteBuilding(b);
+  if (W.dirtyLod && W.lodMesh) { W.lodMesh.instanceMatrix.needsUpdate = true; W.dirtyLod = false; }
+  if (W.dirtyM && W.boxMesh) { W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true; W.dirtyM = false; }
+  if (W.dirtyC && W.boxMesh) {
+    if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
+    if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
+    W.dirtyC = false;
+  }
+}
+
+export function finalize(initialFocusX = 0, initialFocusZ = 0) {
+  const pack = getTexturePack();
+  W.texPack = pack;
+  const patch = makeShaderPatch(pack);
+  const boxes = W.pieces.filter((p: any) => p.shape === 0);
+  const cyls = W.pieces.filter((p: any) => p.shape === 1);
+  const mk = (geo: THREE.BufferGeometry, n: number, list: any[], key: string) => {
+    const count = Math.max(1, n);
+    const style = new THREE.InstancedBufferAttribute(new Float32Array(count), 1);
+    const matA  = new THREE.InstancedBufferAttribute(new Float32Array(count), 1);
+    const restP = new THREE.InstancedBufferAttribute(new Float32Array(count * 3), 3);
     geo.setAttribute('aStyle', style);
-    const mat = new THREE.MeshStandardMaterial({ roughness: 0.82, metalness: 0.05, flatShading: true });
-    mat.onBeforeCompile = shaderPatch;
-    mat.customProgramCacheKey = () => 'citybreak-piece-windows';
-    const m = new THREE.InstancedMesh(geo, mat, Math.max(1, n));
+    geo.setAttribute('aMat', matA);
+    geo.setAttribute('aRestPos', restP);
+    const mat = new THREE.MeshStandardMaterial({ roughness: 0.82, metalness: 0.06 });
+    mat.onBeforeCompile = patch;
+    mat.customProgramCacheKey = () => 'citybreak-triplanar-pbr-' + key;
+    const m = new THREE.InstancedMesh(geo, mat, count);
     m.frustumCulled = false; m.castShadow = true; m.receiveShadow = true;
-    list.forEach((p, i) => { p.inst = i; p.mesh = m; style.setX(i, p.style); });
+    list.forEach((p, i) => {
+      p.inst = i; p.mesh = m;
+      style.setX(i, p.style);
+      matA.setX(i, p.matLayer);
+      restP.setXYZ(i, p.cx, p.cy, p.cz);
+    });
     m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     m.count = n;
     return m;
   };
-  W.boxMesh = mk(new THREE.BoxGeometry(1, 1, 1), boxes.length, boxes);
-  W.cylMesh = mk(new THREE.CylinderGeometry(0.5, 0.5, 1, 14), cyls.length, cyls);
-  G.scene.add(W.boxMesh, W.cylMesh);
-  for (const b of W.buildings) {
+  W.boxMesh = mk(new THREE.BoxGeometry(1, 1, 1), boxes.length, boxes, 'box');
+  W.cylMesh = mk(new THREE.CylinderGeometry(0.5, 0.5, 1, 14), cyls.length, cyls, 'cyl');
+
+  // LOD1 proxy InstancedMesh (1 draw call for every distant building across 3.24 km²)
+  const lodCount = Math.max(1, W.buildings.length);
+  const lodMat = new THREE.MeshStandardMaterial({ roughness: 0.86, metalness: 0.05 });
+  W.lodMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), lodMat, lodCount);
+  W.lodMesh.frustumCulled = false; W.lodMesh.castShadow = false; W.lodMesh.receiveShadow = true;
+  W.lodMesh.count = W.buildings.length;
+
+  G.scene.add(W.boxMesh, W.cylMesh, W.lodMesh);
+
+  W.activeStatic = 0; W.promotedCount = 0; W.streamPromotes = 0; W.streamDemotes = 0;
+  for (let bi = 0; bi < W.buildings.length; bi++) {
+    const b = W.buildings[bi];
+    b.lodIdx = bi;
+    b.lod = 1;
     buildAdjacency(b);
     b.standing = b.pieces.length;
     const v = b.value / Math.max(1, b.pieces.length);
-    for (const p of b.pieces) { p.value = v; }
+    let ar = 0, ag = 0, ab = 0;
+    for (const p of b.pieces) {
+      p.value = v;
+      p.demoted = true;
+      ar += p.r; ag += p.g; ab += p.bl;
+      _c1.setRGB(p.r, p.g, p.bl);
+      p.mesh.setColorAt(p.inst, _c1);
+      hidePiece(p);
+      gridInsert(p);
+    }
+    const inv = 1 / Math.max(1, b.pieces.length);
+    b.avgR = ar * inv; b.avgG = ag * inv; b.avgB = ab * inv;
+    _c1.setRGB(b.avgR, b.avgG, b.avgB);
+    W.lodMesh.setColorAt(bi, _c1);
+    writeLodMatrix(b, true);
   }
-  for (const p of W.pieces) {
-    writeStatic(p);
-    makeStaticCollider(p);
-    gridInsert(p);
-  }
-  W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true;
-  if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
-  if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
+  if (W.lodMesh.instanceColor) W.lodMesh.instanceColor.needsUpdate = true;
+
+  // Promote initial window around focus (landmarks & bridges always stay LOD0)
+  streamBuildings(initialFocusX, initialFocusZ, Infinity);
+
   W.boxMesh.geometry.attributes.aStyle.needsUpdate = true;
   W.cylMesh.geometry.attributes.aStyle.needsUpdate = true;
+  W.boxMesh.geometry.attributes.aMat.needsUpdate = true;
+  W.cylMesh.geometry.attributes.aMat.needsUpdate = true;
+  W.boxMesh.geometry.attributes.aRestPos.needsUpdate = true;
+  W.cylMesh.geometry.attributes.aRestPos.needsUpdate = true;
+  W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true;
+  W.lodMesh.instanceMatrix.needsUpdate = true;
+  if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
+  if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
+  W.dirtyM = W.dirtyC = W.dirtyLod = false;
+  W.snapshots.length = 0;
 }
 
 function writeStatic(p: any) {
@@ -172,16 +457,18 @@ function writeStatic(p: any) {
   _s1.set(p.hx * 2, p.hy * 2, p.shape ? p.hx * 2 : p.hz * 2);
   _m1.compose(_v1, _q1, _s1);
   p.mesh.setMatrixAt(p.inst, _m1);
-  _c1.setRGB(p.r, p.g, p.bl);
+  const k = 1 - clamp(p.dmg, 0, 1) * 0.55;
+  _c1.setRGB(p.r * k, p.g * k, p.bl * k);
   p.mesh.setColorAt(p.inst, _c1);
 }
 
 function makeStaticCollider(p: any) {
   const R = phys.R;
   const d = p.shape === 0 ? R.ColliderDesc.cuboid(p.hx, p.hy, p.hz) : R.ColliderDesc.cylinder(p.hy, p.hx);
-  d.setTranslation(p.cx, p.cy, p.cz).setFriction(0.8);
+  d.setTranslation(p.cx, p.cy, p.cz).setFriction(0.8).setCollisionGroups(CG_WORLD);
   p.collider = phys.world.createCollider(d);
   phys.colliderToPiece.set(p.collider.handle, p);
+  W.activeStatic++;
 }
 
 export function setColor(p: any) {
@@ -209,19 +496,26 @@ export function puff(p: any, n = 4, size = 3) {
   fx.dust(p.cx, p.cy, p.cz, m.dust, n, size, 3, 2);
 }
 
+const SHRINK = SCALE_TABLE.dynamicClearance;
+
 // STATIC -> DYNAMIC (individual body)
 export function release(p: any, vx = 0, vy = 0, vz = 0, wx = 0, wy = 0, wz = 0, quiet = false) {
-  if (p.state !== 0) return;
+  if (p.state !== 0 || p.indestructible) return;
+  if (p.b.lod === 1) promoteBuilding(p.b);
   const R = phys.R, w = phys.world;
-  phys.colliderToPiece.delete(p.collider.handle);
-  w.removeCollider(p.collider, false);
+  if (p.collider) {
+    phys.colliderToPiece.delete(p.collider.handle);
+    w.removeCollider(p.collider, false);
+    W.activeStatic--;
+  }
   const mat = MATERIALS[p.mat];
   const body = w.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(p.cx, p.cy, p.cz).setLinvel(vx, vy, vz).setAngvel({ x: wx, y: wy, z: wz }).setLinearDamping(0.04).setAngularDamping(0.5));
-  const d = p.shape === 0 ? R.ColliderDesc.cuboid(p.hx, p.hy, p.hz) : R.ColliderDesc.cylinder(p.hy, p.hx);
-  d.setDensity(mat.density).setFriction(0.75).setRestitution(mat.restitution);
+  const dx = Math.max(0.03, p.hx - SHRINK), dy = Math.max(0.03, p.hy - SHRINK), dz = Math.max(0.03, p.hz - SHRINK);
+  const d = p.shape === 0 ? R.ColliderDesc.cuboid(dx, dy, dz) : R.ColliderDesc.cylinder(dy, dx);
+  d.setDensity(mat.density).setFriction(0.75).setRestitution(mat.restitution).setCollisionGroups(CG_DEBRIS);
   p.collider = w.createCollider(d, body);
   phys.colliderToPiece.set(p.collider.handle, p);
-  p.body = body; p.state = 1; p.t0 = G.time; p.synced = false; p.prevSp = 0;
+  p.body = body; p.state = 1; p.demoted = false; p.t0 = G.time; p.synced = false; p.prevSp = 0;
   W.dynOrder.push(p); W.dynCount++;
   afterLeave(p, quiet);
 }
@@ -236,21 +530,28 @@ function afterLeave(p: any, quiet: boolean) {
 
 // STATIC cluster -> one rigid compound body (steel frames, chimneys, cranes)
 export function makeCompound(list: any[], vx = 0, vy = 0, vz = 0, tipX = 0, tipZ = 0) {
+  const valid = list.filter((p) => p.state === 0 && !p.indestructible);
+  if (valid.length === 0) return null;
+  if (valid[0].b.lod === 1) promoteBuilding(valid[0].b);
   const R = phys.R, w = phys.world;
   let cx = 0, cy = 0, cz = 0, top = -1e9;
-  for (const p of list) { cx += p.cx; cy += p.cy; cz += p.cz; top = Math.max(top, p.cy + p.hy); }
-  cx /= list.length; cy /= list.length; cz /= list.length;
+  for (const p of valid) { cx += p.cx; cy += p.cy; cz += p.cz; top = Math.max(top, p.cy + p.hy); }
+  cx /= valid.length; cy /= valid.length; cz /= valid.length;
   const body = w.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(cx, cy, cz).setLinvel(vx, vy, vz).setLinearDamping(0.02).setAngularDamping(0.3));
-  const comp = { body, pieces: list, t0: G.time, prevSp: 0, synced: false, mass: 0 };
-  for (const p of list) {
-    phys.colliderToPiece.delete(p.collider.handle);
-    w.removeCollider(p.collider, false);
+  const comp = { body, pieces: valid, t0: G.time, prevSp: 0, synced: false, mass: 0 };
+  for (const p of valid) {
+    if (p.collider) {
+      phys.colliderToPiece.delete(p.collider.handle);
+      w.removeCollider(p.collider, false);
+      W.activeStatic--;
+    }
     const mat = MATERIALS[p.mat];
-    const d = p.shape === 0 ? R.ColliderDesc.cuboid(p.hx, p.hy, p.hz) : R.ColliderDesc.cylinder(p.hy, p.hx);
-    d.setTranslation(p.cx - cx, p.cy - cy, p.cz - cz).setDensity(mat.density).setFriction(0.7).setRestitution(0.05);
+    const dx = Math.max(0.03, p.hx - SHRINK), dy = Math.max(0.03, p.hy - SHRINK), dz = Math.max(0.03, p.hz - SHRINK);
+    const d = p.shape === 0 ? R.ColliderDesc.cuboid(dx, dy, dz) : R.ColliderDesc.cylinder(dy, dx);
+    d.setTranslation(p.cx - cx, p.cy - cy, p.cz - cz).setDensity(mat.density).setFriction(0.7).setRestitution(0.05).setCollisionGroups(CG_DEBRIS);
     p.collider = w.createCollider(d, body);
     phys.colliderToPiece.set(p.collider.handle, p);
-    p.state = 2; p.comp = comp; p.lx = p.cx - cx; p.ly = p.cy - cy; p.lz = p.cz - cz; p.t0 = G.time;
+    p.state = 2; p.demoted = false; p.comp = comp; p.lx = p.cx - cx; p.ly = p.cy - cy; p.lz = p.cz - cz; p.t0 = G.time;
     afterLeave(p, true);
     W.dynCount++;
     comp.mass += p.mass;
@@ -260,7 +561,7 @@ export function makeCompound(list: any[], vx = 0, vy = 0, vz = 0, tipX = 0, tipZ
     const m = body.mass();
     body.applyImpulseAtPoint({ x: tipX * m, y: 0, z: tipZ * m }, { x: cx, y: top, z: cz }, true);
   }
-  fx.dust(cx, cy, cz, MATERIALS[list[0].mat].dust, 10, 6, 5, 3);
+  fx.dust(cx, cy, cz, MATERIALS[valid[0].mat].dust, 10, 6, 5, 3);
   return comp;
 }
 
@@ -281,8 +582,9 @@ export function splitCompound(comp: any) {
   for (const p of live) {
     const s = p._split; delete p._split; const mat = MATERIALS[p.mat];
     const body = w.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(s[0], s[1], s[2]).setRotation(q).setLinvel(s[3], s[4], s[5]).setAngvel(av).setLinearDamping(0.04).setAngularDamping(0.5));
-    const d = p.shape === 0 ? R.ColliderDesc.cuboid(p.hx, p.hy, p.hz) : R.ColliderDesc.cylinder(p.hy, p.hx);
-    d.setDensity(mat.density).setFriction(0.75).setRestitution(mat.restitution);
+    const dx = Math.max(0.03, p.hx - SHRINK), dy = Math.max(0.03, p.hy - SHRINK), dz = Math.max(0.03, p.hz - SHRINK);
+    const d = p.shape === 0 ? R.ColliderDesc.cuboid(dx, dy, dz) : R.ColliderDesc.cylinder(dy, dx);
+    d.setDensity(mat.density).setFriction(0.75).setRestitution(mat.restitution).setCollisionGroups(CG_DEBRIS);
     p.collider = w.createCollider(d, body);
     phys.colliderToPiece.set(p.collider.handle, p);
     p.body = body; p.state = 1; p.comp = null; p.synced = false; p.t0 = G.time; p.prevSp = 0;
@@ -322,14 +624,82 @@ function cullToBudget() {
     if (p.state !== 1) continue;
     if (p.body.isSleeping() || G.time - p.t0 > 12) { cullPiece(p, true); over--; }
   }
-  if (over > 40) { // way over budget in a huge collapse: the oldest awake pieces become a dust puff
+  if (over > 40) {
     for (let k = 0; k < order.length && over > 40; k++) { const p = order[k]; if (p.state === 1) { cullPiece(p, true); over--; } }
   }
-  if (over > 0) for (const c of [...W.compounds]) { // still over budget: settled compounds go
+  if (over > 0) for (const c of [...W.compounds]) {
     if (over <= 0) break;
     if (c.body && c.body.isSleeping()) for (const p of c.pieces) { if (p.state === 2) { cullPiece(p); over--; } }
   }
   W.dynOrder = order.filter((p: any) => p.state === 1 || p.state === 2);
+}
+
+// ---- Reverser tool: 3-deep compact piece-state snapshots ----
+export function takeSnapshot() {
+  const n = W.pieces.length;
+  const standing = new Uint8Array(n);
+  const dmg = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = W.pieces[i];
+    standing[i] = p.state === 0 ? 1 : 0;
+    dmg[i] = p.dmg;
+  }
+  W.snapshots.push({ t: G.time, standing, dmg });
+  if (W.snapshots.length > W.maxSnapshots) W.snapshots.shift();
+  return W.snapshots.length;
+}
+
+export function restoreSnapshot(cx?: number, cz?: number, radius?: number): { restored: number; remaining: number } {
+  if (W.snapshots.length === 0) return { restored: 0, remaining: 0 };
+  const snap = W.snapshots.pop();
+  const w = phys.world;
+  const r2 = radius != null ? radius * radius : Infinity;
+  let restored = 0;
+  for (let i = 0; i < W.pieces.length; i++) {
+    const p = W.pieces[i];
+    if (cx != null && cz != null && r2 < Infinity) {
+      const dx = p.cx - cx, dz = p.cz - cz;
+      if (dx * dx + dz * dz > r2) continue;
+    }
+    const wantStand = snap.standing[i] === 1;
+    if (wantStand && p.state !== 0) {
+      if (p.state === 1 && p.body) {
+        phys.colliderToPiece.delete(p.collider.handle);
+        w.removeRigidBody(p.body); W.dynCount--;
+      } else if (p.state === 2 && p.comp) {
+        phys.colliderToPiece.delete(p.collider.handle);
+        if (p.collider) w.removeCollider(p.collider, false);
+        const c = p.comp; p.comp = null; W.dynCount--;
+        if (!c.pieces.some((q: any) => q.state === 2 && q.comp === c)) {
+          if (c.body) w.removeRigidBody(c.body);
+          c.body = null; const ci = W.compounds.indexOf(c); if (ci >= 0) W.compounds.splice(ci, 1);
+        }
+      }
+      p.body = null; p.comp = null; p.collider = null;
+      p.state = 0; p.dmg = snap.dmg[i]; p.emp = false; p.counted = false; p.lowT = 0; p.prevSp = 0;
+      if (p.b.lod === 0) { p.demoted = false; makeStaticCollider(p); writeStatic(p); }
+      else { p.demoted = true; hidePiece(p); }
+      restored++;
+    } else if (wantStand && p.state === 0 && Math.abs(p.dmg - snap.dmg[i]) > 0.001) {
+      p.dmg = snap.dmg[i];
+      if (!p.demoted) writeStatic(p);
+      restored++;
+    }
+  }
+  W.dynOrder = W.dynOrder.filter((p: any) => p.state === 1 || p.state === 2);
+  for (const b of W.buildings) {
+    let st = 0;
+    for (const p of b.pieces) if (p.state === 0) st++;
+    b.standing = st;
+    b.fallen = b.pieces.length - st;
+    b.destroyed = st === 0 && b.pieces.length > 0;
+    b.dirty = false;
+  }
+  W.dirtyM = W.dirtyC = true;
+  W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true;
+  if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
+  if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
+  return { restored, remaining: W.snapshots.length };
 }
 
 let cullTimer = 0;
@@ -354,7 +724,6 @@ export function updatePieces(dt: number) {
       const v = body.linvel(); const sp = Math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
       if (W.onFast && tnow - p.t0 > 0.05) W.onFast(p, sp, t, v);
       p.prevSp = sp;
-      // settle early: slow for ~0.6 s of simulated time -> force sleep (frame-rate independent)
       if (sp < 0.9 && tnow - p.t0 > 0.8) { p.lowT = (p.lowT || 0) + Math.min(0.2, dt * 3); if (p.lowT > 0.6) { body.sleep(); p.lowT = 0; } } else p.lowT = 0;
     }
   }
@@ -382,6 +751,7 @@ export function updatePieces(dt: number) {
   W.awake = awake;
   cullTimer += dt;
   if (cullTimer > 0.5) { cullTimer = 0; cullToBudget(); }
+  if (W.dirtyLod && W.lodMesh) { W.lodMesh.instanceMatrix.needsUpdate = true; W.dirtyLod = false; }
   if (W.dirtyM) { W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true; W.dirtyM = false; }
   if (W.dirtyC) {
     if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
@@ -396,29 +766,49 @@ function syncBody(p: any, body: any) {
   writeMatrix(p, t.x, t.y, t.z, q.x, q.y, q.z, q.w);
 }
 
-// Reset: restore every piece from stored state (no regeneration)
-export function resetPieces() {
+// Reset: restore every piece from stored state + reset LOD window to (0, 0) (zero regeneration, exact parity)
+export function resetPieces(focusX = 0, focusZ = 0) {
   const w = phys.world;
   for (const c of W.compounds) if (c.body) { w.removeRigidBody(c.body); c.body = null; }
   W.compounds.length = 0;
   for (const p of W.pieces) {
     if (p._split) delete p._split;
-    if (p.state === 0) {
-      if (p.dmg > 0 || p.emp) { p.dmg = 0; p.emp = false; writeStatic(p); }
+    if (p.state === 1 && p.body) { phys.colliderToPiece.delete(p.collider.handle); w.removeRigidBody(p.body); }
+    else if (p.state === 2 && p.collider) { phys.colliderToPiece.delete(p.collider.handle); }
+    else if (p.state === 0) {
+      if (p.dmg > 0 || p.emp) { p.dmg = 0; p.emp = false; if (!p.demoted) writeStatic(p); }
       p.counted = false; p.hitCd = 0; p.lowT = 0; p.prevSp = 0;
       continue;
     }
-    if (p.state === 1 && p.body) { phys.colliderToPiece.delete(p.collider.handle); w.removeRigidBody(p.body); }
-    else if (p.state === 2 && p.collider) { phys.colliderToPiece.delete(p.collider.handle); }
     p.body = null; p.comp = null; p.collider = null;
     p.state = 0; p.dmg = 0; p.emp = false; p.counted = false; p.hitCd = 0; p.lowT = 0; p.prevSp = 0;
-    makeStaticCollider(p);
-    writeStatic(p);
+    if (p.b.lod === 0) {
+      p.demoted = false;
+      makeStaticCollider(p);
+      writeStatic(p);
+    } else {
+      p.demoted = true;
+      hidePiece(p);
+    }
   }
-  W.dynOrder.length = 0; W.dynCount = 0; W.awake = 0; cullTimer = 0;
-  for (const b of W.buildings) { b.standing = b.pieces.length; b.destroyed = false; b.fallen = 0; b.dirty = false; b.srcs.clear(); b.sliced = -99; b.timers = 0; b.passFrac = 0; b.lastX = b.cx; b.lastZ = b.cz; }
-  W.dirtyM = W.dirtyC = true;
+  W.dynOrder.length = 0; W.dynCount = 0; W.awake = 0; cullTimer = 0; W.snapshots.length = 0;
+  for (const b of W.buildings) {
+    b.standing = b.pieces.length; b.destroyed = false; b.fallen = 0; b.dirty = false;
+    b.srcs.clear(); b.sliced = -99; b.timers = 0; b.passFrac = 0; b.lastX = b.cx; b.lastZ = b.cz;
+  }
+  // Deterministically align LOD0/LOD1 with initial focus window for exact collider parity across resets
+  const p2 = WORLD.stream.promoteDist * WORLD.stream.promoteDist;
+  for (const b of W.buildings) {
+    const dx = b.cx - focusX, dz = b.cz - focusZ;
+    const wantLod0 = b.alwaysLod0 || (dx * dx + dz * dz <= p2);
+    if (wantLod0 && b.lod === 1) promoteBuilding(b);
+    else if (!wantLod0 && b.lod === 0) demoteBuilding(b);
+  }
+  W.streamCursor = 0;
+  W.dirtyM = W.dirtyC = W.dirtyLod = true;
   W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true;
+  W.lodMesh.instanceMatrix.needsUpdate = true;
   if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
   if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
+  W.dirtyM = W.dirtyC = W.dirtyLod = false;
 }

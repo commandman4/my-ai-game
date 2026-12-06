@@ -97,3 +97,5 @@ export function unlock(id: string) {
 function checkNumeric() {
   for (const a of ACHIEVEMENTS) if (a.test && !persist.achievements[a.id] && a.test(persist.stats)) unlock(a.id);
 }
+
+bus.on('bridge_down', () => addStat('bridges'));

@@ -2,6 +2,7 @@
 // Damage, explosions, structural integrity walk, floor-by-floor collapse with secondary beats, fire.
 import * as THREE from 'three';
 import { G, phys, rnd, rr, bus, clamp } from './core';
+import { QUERY_DYNAMIC } from './groups';
 import { MATERIALS, DISTRICTS } from './config';
 import { W, queryStanding, release, makeCompound, setColor, setRaw } from './pieces';
 import { fx } from './fx';
@@ -21,9 +22,13 @@ export function initDestruct() {
 }
 export function resetDestruct() {
   dirtyList.length = 0; timers.length = 0; quakeAcc = 0; _st.clear();
-  for (const b of W.buildings) { b.beat2 = false; b.weaken = 0; b.dirtyQ = false; b.reported = false; }
+  for (const b of W.buildings) {
+    b.beat2 = false; b.weaken = 0; b.dirtyQ = false; b.reported = false;
+    if (b.kind === 'bridge') b.intact = true;
+  }
   for (const k in districtTotals) districtTotals[k].down = 0;
 }
+export function getDistrictTotals() { return districtTotals; }
 
 function onBreak(p: any) {
   const b = p.b;
@@ -55,9 +60,10 @@ export function damagePiece(p: any, e: number, src: string, cx: number, cy: numb
 // Rapier shape query: only dynamic bodies are touched, never the whole world.
 const _st = new Map<number, number>();
 let stampB = 0;
-function shockDynamic(x: number, y: number, z: number, radius: number, power: number, up: number) {
+function shockDynamic(x: number, y: number, z: number, radius: number, power: number, up: number, excludeBody?: any) {
   const R = phys.R;
   stampB++;
+  const exclB = excludeBody && phys.world.bodies.contains(excludeBody.handle) ? excludeBody : undefined;
   phys.world.intersectionsWithShape({ x, y, z }, { x: 0, y: 0, z: 0, w: 1 }, new R.Ball(radius), (col: any) => {
     const body = col.parent();
     if (!body || !body.isDynamic()) return true;
@@ -74,7 +80,7 @@ function shockDynamic(x: number, y: number, z: number, radius: number, power: nu
     body.applyImpulse({ x: dx * k, y: dy * k + m * v * up, z: dz * k }, true);
     body.applyTorqueImpulse({ x: (rnd() - 0.5) * m * v * 0.4, y: (rnd() - 0.5) * m * v * 0.4, z: (rnd() - 0.5) * m * v * 0.4 }, true);
     return true;
-  }, R.QueryFilterFlags.EXCLUDE_FIXED);
+  }, R.QueryFilterFlags.EXCLUDE_FIXED | R.QueryFilterFlags.EXCLUDE_SENSORS, QUERY_DYNAMIC, undefined, exclB);
   if (_st.size > 4000) _st.clear();
 }
 
@@ -89,8 +95,8 @@ export function blast(x: number, y: number, z: number, radius: number, power: nu
     if (o.vertical) { const dh = Math.hypot(p.cx - x, p.cz - z); e *= clamp(1.2 - dh / (radius * 0.6), 0.1, 1); }
     damagePiece(p, e, src, x, y, z, imp);
   });
-  shockDynamic(x, y, z, radius * 1.05, power * imp, o.up ?? 0.25);
-  bus.emit('blast', { x, y, z, radius, power, src });
+  shockDynamic(x, y, z, radius * 1.05, power * imp, o.up ?? 0.25, o.excludeBody);
+  bus.emit('blast', { x, y, z, radius, power, src, ownerId: o.ownerId, allowSelfDamage: !!o.allowSelfDamage });
   return near;
 }
 
@@ -174,7 +180,7 @@ export function collapse(b: any) {
     if (!dropped) break;
   }
   const U: any[] = [];
-  for (let i = 0; i < n; i++) if (P[i].state === 0 && c[i] > L) U.push(P[i]);
+  for (let i = 0; i < n; i++) if (P[i].state === 0 && !P[i].indestructible && c[i] > L) U.push(P[i]);
   if (!U.length) { b.weaken = 0; checkDestroyed(b); return 0; }
   let released = 0;
   const dirX = b.cx - b.lastX, dirZ = b.cz - b.lastZ, dl = Math.hypot(dirX, dirZ) || 1;
@@ -225,14 +231,30 @@ export function collapse(b: any) {
 }
 
 function checkDestroyed(b: any) {
+  if (b.kind === 'bridge' && b.intact) {
+    let deckUp = 0;
+    for (const dp of b.deckPieces || []) if (dp.state === 0) deckUp++;
+    if (b.deckPieces?.length && deckUp < b.deckPieces.length) {
+      b.intact = false;
+      b.destroyed = true;
+      addStat('bridges');
+      bus.emit('bridge_down', { b, bridgeId: b.bridgeId });
+    }
+    return;
+  }
   if (b.destroyed || b.kind !== 'building' || b.landmark) return;
-  if (b.standing <= b.pieces.length * 0.22) {
+  const threshold = b.isGrandSpire ? (b.corePieces || 0) + (b.shellPieces || 0) * 0.22 : b.pieces.length * 0.22;
+  if (b.standing <= threshold) {
     b.destroyed = true;
     addStat('buildings');
-    const d = districtTotals[b.district]; d.down++;
+    const d = districtTotals[b.district];
+    if (d) d.down++;
     bus.emit('building_down', { b, only: b.srcs });
+    if (b.isGrandSpire) bus.emit('spire_hollowed', { b });
     if (b.srcs.size === 1 && b.srcs.has('quake')) unlock('quakeonly');
-    if (d.total > 0 && d.down / d.total >= 0.9) { unlock('flatten'); bus.emit('flattened', { district: b.district }); }
+    if (d && d.total > 0 && d.down / d.total >= 0.9) { unlock('flatten'); bus.emit('flattened', { district: b.district }); }
+    // Persistent aftermath ember smoke over ruins (capped cleanly inside fx)
+    if (fx.addAftermath) fx.addAftermath(b.cx, b.cz, Math.min(18, Math.max(5, (b.maxX - b.minX) * 0.4)));
   }
 }
 
@@ -335,13 +357,14 @@ export function quakeTick(dt: number, mag: number) {
   }
 }
 
-export function dynamicInRadius(x: number, y: number, z: number, radius: number, cb: (body: any, col: any) => void) {
+export function dynamicInRadius(x: number, y: number, z: number, radius: number, cb: (body: any, col: any) => void, excludeBody?: any) {
   const R = phys.R; stampB++;
+  const exclB = excludeBody && phys.world.bodies.contains(excludeBody.handle) ? excludeBody : undefined;
   phys.world.intersectionsWithShape({ x, y, z }, { x: 0, y: 0, z: 0, w: 1 }, new R.Ball(radius), (col: any) => {
     const body = col.parent();
     if (!body || !body.isDynamic() || _st.get(body.handle) === stampB) return true;
     _st.set(body.handle, stampB); cb(body, col); return true;
-  }, R.QueryFilterFlags.EXCLUDE_FIXED);
+  }, R.QueryFilterFlags.EXCLUDE_FIXED | R.QueryFilterFlags.EXCLUDE_SENSORS, QUERY_DYNAMIC, undefined, exclB);
   if (_st.size > 4000) _st.clear();
 }
 export { setRaw };

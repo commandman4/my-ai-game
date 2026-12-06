@@ -20,14 +20,21 @@ import { audio } from '../src/game/audio';
 import { GodCamera } from '../src/game/camera';
 import { fx } from '../src/game/fx';
 import { buildCity, city } from '../src/game/city';
-import { W, queryStanding, updatePieces, resetPieces, release } from '../src/game/pieces';
-import { initDestruct, updateDestruct, resetDestruct, damagePiece, dynamicInRadius } from '../src/game/destruct';
+import { W, queryStanding, updatePieces, resetPieces, release, streamBuildings, promoteAll, takeSnapshot, restoreSnapshot } from '../src/game/pieces';
+import { initDestruct, updateDestruct, resetDestruct, damagePiece, dynamicInRadius, boom } from '../src/game/destruct';
 import { weapons } from '../src/game/weapons';
 import { disasters } from '../src/game/disasters';
 import { vehicles } from '../src/game/vehicles';
 import { pvt } from '../src/game/vehicleTools';
 import { peds } from '../src/game/peds';
 import { feed, wireFeed } from '../src/game/feed';
+import { WORLD, CAMERA, DISTRICTS, TOOL_BY_ID } from '../src/game/config';
+import { runGeometryAudit } from '../src/game/audit';
+import { packGroups, groupsMatch, GROUP, CG_WORLD, CG_VEHICLE, CG_PROJECTILE, CG_SENSOR, QUERY_PROJECTILE } from '../src/game/groups';
+import { getTexturePack } from '../src/game/textures';
+import { TOD_PRESETS, WEATHER_MODS, atmosphere } from '../src/game/atmosphere';
+import { director, isInsideCameraFrustum } from '../src/game/ai';
+import { CHALLENGES, challenges } from '../src/game/challenges';
 
 let passed = 0;
 async function test(name: string, fn: () => void | Promise<void>) {
@@ -137,11 +144,13 @@ function stepFrames(n: number, dt = 1 / 60) {
     }
   });
 
-  await test('city.crater() skips water/quay and keeps finite normals on land', () => {
+  await test('city.crater() skips water/quay/river and keeps finite normals on land', () => {
     const pos = city.ground.geometry.attributes.position.array;
     const before = Float32Array.from(pos);
-    city.crater(160, -260, 20, 4); // deep in harbour water
+    city.crater(600, -680, 20, 4); // deep in harbour bay water (x in [320,900], z in [-900,-440])
     assert.deepEqual(pos, before, 'crater inside harbour water should not deform ground');
+    city.crater(0, 410, 18, 4); // inside Riverford river channel (z in [370,450])
+    assert.deepEqual(pos, before, 'crater inside Riverford river should not deform ground');
     city.crater(-150, -150, 14, 3); // downtown land
     let changed = 0;
     for (let i = 1; i < pos.length; i += 3) if (pos[i] !== before[i]) changed++;
@@ -151,18 +160,20 @@ function stepFrames(n: number, dt = 1 / 60) {
     city.resetGround();
   });
 
-  await test('pieces shader patch guards USE_INSTANCING and spatial grid clamps extreme/NaN queries', () => {
+  await test('pieces triplanar PBR shader patch guards USE_INSTANCING and spatial grid clamps extreme/NaN queries', () => {
     const mat = W.boxMesh.material;
     assert.equal(typeof mat.customProgramCacheKey, 'function');
     assert.ok(mat.customProgramCacheKey().length > 0);
-    const shader = {
+    const shader: any = {
+      uniforms: {},
       vertexShader: '#include <common>\n#include <begin_vertex>\n',
-      fragmentShader: '#include <common>\n#include <color_fragment>\n',
+      fragmentShader: '#include <common>\n#include <color_fragment>\n#include <roughnessmap_fragment>\n#include <normal_fragment_maps>\n',
     };
     mat.onBeforeCompile(shader);
     assert.ok(shader.vertexShader.includes('#ifdef USE_INSTANCING'), 'vertex patch must guard USE_INSTANCING');
-    assert.ok(shader.fragmentShader.includes('varying float vSt;'), 'fragment patch must declare vSt varying');
-    assert.ok(shader.fragmentShader.includes('float rows ='), 'fragment patch must compute multi-storey window rows');
+    assert.ok(shader.fragmentShader.includes('varying vec3 vMeta;'), 'fragment patch must declare vMeta varying');
+    assert.ok(shader.fragmentShader.includes('sampler2DArray uAlbedoArr'), 'fragment patch must sample procedural PBR DataArrayTexture');
+    assert.ok(shader.fragmentShader.includes('viewMatrix'), 'triplanar normal patch must transform world-space normals to view space');
     let hits = 0;
     queryStanding(1e9, 0, -1e9, 20, () => hits++);
     queryStanding(NaN, 0, 0, 20, () => hits++);
@@ -445,6 +456,212 @@ function stepFrames(n: number, dt = 1 / 60) {
     assert.ok(Math.abs(gc.yawVel) <= 6, `orbit yawVel must clamp to [-6, 6], got ${gc.yawVel}`);
     gc.update(0.016);
     assert.ok(Number.isFinite(cam.position.x) && Number.isFinite(cam.position.y) && Number.isFinite(cam.position.z));
+  });
+
+  // ---- v3.0 D1–D6 + B8 Regression Tests ----
+  await test('D1: Rapier 0.21.0 bit layout & 5 armed vehicles fire 10 s (600 ticks) with 0 self-damage', () => {
+    assert.equal(packGroups(0x0001, 0x0002), 0x00010002, 'membership must occupy high 16 bits');
+    assert.equal(groupsMatch(QUERY_PROJECTILE, CG_WORLD), true, 'projectile query must match CG_WORLD');
+    assert.equal(groupsMatch(QUERY_PROJECTILE, CG_VEHICLE), true, 'projectile query must match CG_VEHICLE');
+    assert.equal(groupsMatch(QUERY_PROJECTILE, CG_SENSOR), false, 'projectile query must exclude CG_SENSOR');
+    assert.equal(groupsMatch(CG_PROJECTILE, CG_PROJECTILE), false, 'projectiles must not collide with each other');
+    assert.notEqual(GROUP.PROJECTILE, GROUP.VEHICLE);
+    for (const kind of ['plane', 'heli', 'saucer', 'tank', 'gunship']) {
+      fullReset();
+      const y = kind === 'gunship' ? 140 : kind === 'plane' ? 95 : kind === 'saucer' ? 50 : kind === 'heli' ? 40 : undefined;
+      const v = vehicles.spawn(kind, 0, -520, { yaw: 0, ...(y !== undefined ? { y } : {}) });
+      phys.world.step();
+      const hp0 = v.hp;
+      pvt.enter(v);
+      const aim = new THREE.Vector3(v.pos.x, Math.max(2, v.pos.y - 2), v.pos.z + 180);
+      for (let i = 0; i < 600; i++) {
+        G.time += 1 / 60;
+        aim.set(v.pos.x + Math.sin(v.yaw) * 180, Math.max(2, v.pos.y - (kind === 'gunship' ? 120 : 1)), v.pos.z + Math.cos(v.yaw) * 180);
+        pvt.tick(1 / 60, { keys: new Set(), left: true, right: true, aim });
+        phys.world.step();
+        updatePieces(1 / 60);
+        updateDestruct();
+      }
+      assert.equal(v.hp, hp0, `${kind} took self-damage firing both weapons for 10s (${hp0} -> ${v.hp})`);
+      pvt.exit(false, false);
+      pvt.reset();
+    }
+  });
+
+  await test('D1 negative: heli missile armed in flight damages wall 18 m ahead without hurting shooter', () => {
+    fullReset();
+    streamBuildings(0, -150, Infinity);
+    const b = W.buildings.find((x) => x.kind === 'building' && x.district === 'downtown' && x.pieces.length > 20);
+    assert.ok(b, 'expected downtown building');
+    const standing0 = b.standing;
+    const heli = vehicles.spawn('heli', b.cx, b.cz - 34, { y: 12, yaw: 0 });
+    phys.world.step();
+    const hp0 = heli.hp;
+    pvt.enter(heli);
+    const dir = new THREE.Vector3(0, 0, 1);
+    const p0 = heli.pos.clone().addScaledVector(dir, 5);
+    pvt.shell(p0, dir, 90, 'missile', 11, 220, 'heli-msl', 0, heli.collider, { ownerBody: heli.body, armTime: 0.025, minArmDistance: 2.5 });
+    for (let i = 0; i < 60; i++) {
+      G.time += 1 / 60;
+      pvt.tick(1 / 60, { keys: new Set(), left: false, right: false, aim: new THREE.Vector3(b.cx, 12, b.cz) });
+      phys.world.step();
+      updatePieces(1 / 60);
+      updateDestruct();
+    }
+    assert.ok(b.standing < standing0, `expected heli missile to damage ${b.name} (${standing0} -> ${b.standing})`);
+    assert.equal(heli.hp, hp0, 'heli should take 0 self-damage hitting wall ahead');
+    pvt.exit(false, false);
+    pvt.reset();
+  });
+
+  await test('D2: 9x world (3.24 km^2), 8 districts, 7 destructible bridges, LOD streaming hysteresis', () => {
+    fullReset();
+    assert.equal(WORLD.size, 1800);
+    assert.equal((WORLD.size * WORLD.size) / 1e6, 3.24);
+    assert.equal(DISTRICTS.length, 8);
+    assert.equal(city.bridges.length, 7);
+    assert.ok(city.graph.nodes.length >= 30 && city.graph.edges.length >= 50);
+    assert.ok(WORLD.stream.promoteDist < WORLD.stream.demoteDist, 'hysteresis requires promoteDist < demoteDist');
+    streamBuildings(0, 0, Infinity);
+    const nearPromoted = W.promotedCount;
+    assert.ok(nearPromoted > 50 && nearPromoted < W.buildings.length, 'streaming must promote subset at origin');
+    const farB = W.buildings.find((b) => b.kind === 'building' && !b.alwaysLod0 && Math.hypot(b.cx, b.cz) > 760);
+    assert.ok(farB && farB.lod === 1, 'far non-landmark building outside demoteDist must start demoted (LOD1)');
+    streamBuildings(farB.cx, farB.cz, Infinity);
+    assert.equal(farB.lod, 0, 'streaming around far building must promote it to LOD0');
+    streamBuildings(0, 0, Infinity);
+    assert.equal(farB.lod, 1, 'streaming back to origin outside demoteDist must demote far building to LOD1');
+  });
+
+  await test('D3: full-world headless geometry audit G1-G7 reports 0 offenders across all buildings & pieces', () => {
+    fullReset();
+    promoteAll();
+    const rep = runGeometryAudit(G.scene, (x, z) => city.groundY(x, z), { decals: fx.decals });
+    assert.equal(rep.totalOffenders, 0, `expected 0 geometry offenders, got ${rep.totalOffenders}: ${JSON.stringify(rep.counts)}`);
+  });
+
+  await test('D4: procedural PBR texture atlas <= 32 MB, 64 texels/m, triplanar shader active', () => {
+    const pbr = getTexturePack();
+    assert.equal(pbr.texelsPerMetre, 64);
+    const totalMBWithMips = pbr.totalBytesWithMips / 1048576;
+    assert.ok(totalMBWithMips <= 32, `texture memory ${totalMBWithMips.toFixed(2)} MB exceeds 32 MB cap`);
+    assert.ok(pbr.totalBytesBase > 0 && pbr.albedoArray.image.depth >= 6);
+    assert.ok(W.uniforms && W.uniforms.uTileScale.value === 1 / 4);
+  });
+
+  await test('D5: atmosphere TOD/weather gameplay mods, 4800 particle pool, 3 distinct shake curves, near >= 0.5', () => {
+    assert.ok(CAMERA.near >= 0.5, `camera near plane ${CAMERA.near} must be >= 0.5 m`);
+    assert.deepEqual(Object.keys(TOD_PRESETS).sort(), ['dawn', 'dusk', 'noon']);
+    assert.ok(WEATHER_MODS.rain.teslaMul > 1 && WEATHER_MODS.storm.teslaMul > WEATHER_MODS.rain.teslaMul);
+    assert.ok(WEATHER_MODS.rain.dustDragMul > 1 && WEATHER_MODS.rain.fireSpreadMul < 1);
+    assert.ok(fx.poolCapacity() >= 4800, `expected >= 4800 pooled particles, got ${fx.poolCapacity()}`);
+    const rc = fx.sampleShakeCurve('recoil', 0.2);
+    const ex = fx.sampleShakeCurve('explosion', 0.2);
+    const rm = fx.sampleShakeCurve('rumble', 0.2);
+    assert.ok(rc !== ex && ex !== rm && rc !== rm, 'shake curves must be distinct');
+    atmosphere.apply('dusk', 'storm', G.scene);
+    assert.equal(G.weatherMods.teslaMul, WEATHER_MODS.storm.teslaMul);
+    atmosphere.apply('noon', 'clear', G.scene);
+  });
+
+  await test('D6: director escalates off-screen only (0 frustum spawns), locks on spectacle, bridges reroute traffic', () => {
+    fullReset();
+    director.init(); director.reset();
+    G.settings = { ...G.settings, responders: true, combat: false };
+    const testCam = new THREE.PerspectiveCamera(50, 16 / 9, 0.6, 4800);
+    testCam.position.set(0, 160, 240);
+    testCam.lookAt(0, 0, 0);
+    testCam.updateMatrixWorld(true);
+    testCam.updateProjectionMatrix();
+    G.focus = new THREE.Vector3(0, 0, 0);
+    assert.equal(isInsideCameraFrustum(0, 2, 0, testCam), true);
+    assert.equal(isInsideCameraFrustum(0, 2, 480, testCam), false);
+    director.heat = 75;
+    director.update(0.1, testCam);
+    assert.equal(director.stage, 3, 'high heat must escalate responder stage to 3');
+    const prevUnits = new Set(director.units);
+    for (let i = 0; i < 40; i++) {
+      director.update(0.3, testCam);
+      for (const u of director.units) {
+        if (!prevUnits.has(u)) {
+          prevUnits.add(u);
+          assert.equal(isInsideCameraFrustum(u.v.pos.x, u.v.pos.y, u.v.pos.z, testCam), false, 'responder spawned inside active camera frustum');
+        }
+      }
+    }
+    assert.ok(prevUnits.size >= 1, 'expected at least one responder to actually spawn off-screen');
+    // Bridge breakdown triggers live reroute via road graph
+    const nNorth = city.graph.nodes.filter((n) => n.x === 0 && n.z < 370).sort((a, b) => b.z - a.z)[0];
+    const nSouth = city.graph.nodes.filter((n) => n.x === 0 && n.z > 450).sort((a, b) => a.z - b.z)[0];
+    assert.ok(nNorth && nSouth, 'expected road graph nodes flanking centre bridge');
+    const r0 = city.findRoute(nNorth.id, nSouth.id);
+    assert.ok(r0 && r0.length === 2, 'direct crossing over intact centre bridge expected');
+    city.bridges[3].intact = false;
+    const r1 = city.findRoute(nNorth.id, nSouth.id);
+    assert.ok(r1 && r1.length > 2, 'detour route via intact neighbour bridge expected after centre bridge collapses');
+    city.bridges[3].intact = true;
+    director.reset();
+  });
+
+  await test('B8: The Grand Spire indestructible core stays standing while shell hollows', () => {
+    fullReset();
+    const spire = W.buildings.find((b) => b.isGrandSpire);
+    assert.ok(spire, 'expected The Grand Spire landmark');
+    assert.ok(spire.top >= 135, `expected Grand Spire >= 135 m, got ${spire.top}`);
+    streamBuildings(spire.cx, spire.cz, Infinity);
+    const core = spire.pieces.filter((p) => p.indestructible);
+    assert.ok(core.length >= 8, 'Grand Spire must have indestructible core segments');
+    damagePiece(core[0], 999999, 'nuke', core[0].cx, core[0].cy, core[0].cz, 5);
+    assert.equal(core[0].state, 0, 'indestructible Spire core must never break');
+  });
+
+  await test('B8: 4 new tools (crane, tunneler, levitator, reverser 3-snapshot rewind) work & reset cleanly', () => {
+    fullReset();
+    for (const id of ['crane', 'tunneler', 'levitator', 'reverser']) assert.ok(TOOL_BY_ID[id], `missing tool ${id}`);
+    const tgt = W.buildings.find((b) => b.kind === 'building' && b.district === 'downtown' && b.pieces.length > 12);
+    assert.ok(tgt, 'expected downtown building for reverser test');
+    streamBuildings(tgt.cx, tgt.cz, Infinity);
+    const hit = { point: new THREE.Vector3(tgt.cx, 2, tgt.cz), normal: new THREE.Vector3(0, 1, 0) };
+    const snapCount0 = takeSnapshot();
+    assert.equal(snapCount0, 1);
+    const standingBefore = W.pieces.filter((p) => p.state === 0).length;
+    boom(tgt.cx, 4, tgt.cz, 28, 420, { src: 'test' });
+    phys.world.step(); updatePieces(1 / 60); updateDestruct();
+    const standingAfter = W.pieces.filter((p) => p.state === 0).length;
+    assert.ok(standingAfter < standingBefore, 'boom must break pieces before reverser test');
+    const rev = restoreSnapshot();
+    assert.ok(rev.restored > 0, 'reverser snapshot must restore fallen pieces');
+    assert.equal(W.pieces.filter((p) => p.state === 0).length, standingBefore, 'reverser must restore exact standing piece count');
+    // Ring buffer caps at 3 snapshots
+    takeSnapshot(); takeSnapshot(); takeSnapshot(); takeSnapshot();
+    assert.equal(W.snapshots.length, 3, 'reverser snapshot ring buffer must cap at 3');
+    // Fire crane, tunneler, levitator and tick briefly without throwing
+    weapons.fire('crane', hit, 1);
+    weapons.fire('tunneler', hit, 1);
+    weapons.fire('levitator', hit, 1);
+    assert.equal(weapons.entities.length, 3);
+    for (let i = 0; i < 30; i++) { G.time += 1 / 60; weapons.update(1 / 60); phys.world.step(); updatePieces(1 / 60); }
+    weapons.reset();
+    assert.equal(weapons.entities.length, 0);
+  });
+
+  await test('B8: 12 seeded challenges cover all districts & evaluate win state', () => {
+    fullReset();
+    assert.equal(CHALLENGES.length, 12);
+    const seeds = new Set(CHALLENGES.map((c) => c.seed));
+    assert.equal(seeds.size, 12, 'each challenge must have a unique deterministic seed');
+    const def = challenges.start('c03_cut_river', 0);
+    assert.ok(def);
+    assert.equal(challenges.status, 'running');
+    city.bridges[0].intact = false;
+    city.bridges[1].intact = false;
+    city.bridges[2].intact = false;
+    challenges.update(1, 0);
+    assert.equal(challenges.status, 'won', 'breaking 3 bridges must win c03_cut_river');
+    city.bridges[0].intact = true;
+    city.bridges[1].intact = true;
+    city.bridges[2].intact = true;
+    challenges.stop();
   });
 
   console.log(`\nALL ${passed} TESTS PASSED`);
