@@ -1,0 +1,15 @@
+EVIDENCE/M6.txt - Fire, Heat & Time (100 ms Raw-dt Engine)
+Timestamp: 2026-12-07T05:44:44.671Z
+Tab-return clamp updateThermal(10.0s): 5 ticks (max 5 = 0.50 s)
+Concrete column heating timeline (note pink shift r=0.51 at 270C):
+  t=0.5s temp=70.0C stage=1 cond=0.964 spall=0.00 rgb=(0.44,0.42,0.36)
+  t=1.5s temp=170.0C stage=2 cond=0.893 spall=0.06 rgb=(0.42,0.40,0.35)
+  t=2.5s temp=270.0C stage=2 cond=0.821 spall=0.36 rgb=(0.51,0.39,0.35)
+  t=3.5s temp=370.0C stage=3 cond=0.713 spall=0.96 rgb=(0.41,0.39,0.34)
+  t=4.0s temp=420.0C stage=3 cond=0.650 spall=1.26 rgb=(0.43,0.40,0.37)
+Total spalling chips emitted: 84
+Extinguisher: temp 420.0C -> 200.0C | cond 0.650 -> 0.650 (0 healed) | spall 1.26 -> 1.26
+Unheated cooling 1.0 s: 200.0C -> 192.0C (delta=8.00 C/s, target 8.0 C/s)
+Re-ignite to stage 4 failure: state=1 (released dynamic) at tick +39 (3.9s, temp=816.0C)
+Emitter cap (spawned 30): live=24/24, oldest live id=9 (expected 9)
+Status: PASS (MEASURED)

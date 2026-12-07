@@ -48,15 +48,15 @@ export function Screens() {
         <div className="text-center">
           <div className="text-[11px] uppercase tracking-[0.5em] text-slate-300">Destruction sandbox</div>
           <h1 className="text-6xl sm:text-8xl font-black tracking-tight text-white" style={{ textShadow: '0 4px 30px rgba(255,120,50,.6)' }}>CITY BREAK</h1>
-          <div className="text-slate-200 mt-1 tracking-widest">PORT MERIDIAN · v3.0 · 3.24 KM²</div>
+          <div className="text-slate-200 mt-1 tracking-widest">PORT MERIDIAN · v5.0 · 3.24 KM²</div>
         </div>
         <div className="glass rounded-2xl p-5 text-center max-w-md w-full">
           <div className="text-[10px] uppercase tracking-widest text-slate-400">Lifetime damage</div>
           <Money value={damage} className="text-4xl font-black text-orange-400 tabular-nums" />
           <div className="text-xs text-slate-300 mt-3 leading-relaxed">
             Drag to orbit · wheel zooms toward the cursor · right-drag pans · WASD/QE/RF move<br />
-            8 districts · 7 destructible bridges · The Grand Spire · 4 new tools · 12 challenges<br />
-            V time-of-day · U weather · Z slow-mo · G detonate · F3 debug · F4 audit · Backspace reset
+            9 structural failure modes · 4-stage thermal fire · hold TAB cutaway · 4 contracts + 12 challenges<br />
+            F1 perf · F2 structure · F3 debug · F4 audit · V time · U weather · Z slow-mo · G detonate
           </div>
           <div className="flex gap-2 justify-center mt-4 flex-wrap">
             <button className="hud-btn on text-base" disabled={!ready} onClick={() => game.start()}>{ready ? 'Play' : loadMsg}</button>
@@ -72,7 +72,7 @@ export function Screens() {
       <Frame title="Paused" onClose={close}>
         <div className="grid gap-2">
           <button className="hud-btn on" onClick={close}>Resume</button>
-          <button className="hud-btn" onClick={() => game.setScreen('challenges')}>Challenges (12)</button>
+          <button className="hud-btn" onClick={() => game.setScreen('challenges')}>Contracts &amp; Challenges ({CHALLENGES.length})</button>
           <button className="hud-btn" onClick={() => { game.reset(); close(); }}>Reset city</button>
           <button className="hud-btn" onClick={() => game.setScreen('settings')}>Settings</button>
           <button className="hud-btn" onClick={() => game.setScreen('stats')}>Statistics</button>
@@ -82,6 +82,7 @@ export function Screens() {
         <div className="mt-4 pt-3 border-t border-white/10">
           <div className="text-[10px] uppercase tracking-widest text-slate-400 mb-2">Fast-travel districts</div>
           <div className="grid grid-cols-2 gap-1.5">
+            <button className="hud-btn on text-xs py-1 col-span-2" onClick={() => { game.jumpToDistrict('proving'); close(); }}>Proving Yard (Twin Towers &amp; Contracts)</button>
             {DISTRICTS.map((d) => (
               <button key={d.id} className="hud-btn text-xs py-1" onClick={() => { game.jumpToDistrict(d.id); close(); }}>{d.name}</button>
             ))}
@@ -91,16 +92,16 @@ export function Screens() {
     );
   if (screen === 'challenges')
     return (
-      <Frame title={`Challenges ${challenges.completed.size}/${CHALLENGES.length}`} onClose={close} wide>
+      <Frame title={`Demolition Contracts & Challenges ${challenges.completed.size}/${CHALLENGES.length}`} onClose={close} wide>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
           {CHALLENGES.map((c) => {
             const done = challenges.completed.has(c.id);
             return (
-              <div key={c.id} className={`rounded-xl p-3 border text-xs flex flex-col justify-between gap-2 ${done ? 'border-emerald-400/70 bg-emerald-500/15' : 'border-white/10 bg-white/5'}`}>
+              <div key={c.id} className={`rounded-xl p-3 border text-xs flex flex-col justify-between gap-2 ${done ? 'border-emerald-400/70 bg-emerald-500/15' : c.isContract ? 'border-cyan-400/45 bg-cyan-500/10' : 'border-white/10 bg-white/5'}`}>
                 <div>
                   <div className="flex justify-between items-center gap-1">
-                    <span className="font-bold text-orange-300 text-sm">{c.title}</span>
-                    {done && <span className="text-emerald-300 font-bold">DONE</span>}
+                    <span className={`font-bold text-sm ${c.isContract ? 'text-cyan-300' : 'text-orange-300'}`}>{c.title}</span>
+                    {done ? <span className="text-emerald-300 font-bold">DONE</span> : c.isContract && <span className="text-[10px] text-cyan-200 uppercase">Brief</span>}
                   </div>
                   <div className="text-[10px] uppercase tracking-wider text-slate-400 mt-0.5">{c.district} · {c.tod} · {c.weather} · {c.timeLimit}s</div>
                   <div className="text-slate-200 mt-1.5 leading-snug">{c.desc}</div>
@@ -141,6 +142,8 @@ export function Screens() {
           <Row key={k} label={l}><input type="checkbox" className="w-5 h-5 accent-orange-500" checked={!!st[k]} onChange={(e) => set({ [k]: e.target.checked })} /></Row>
         ))}
         <div className="mt-3 flex gap-2 flex-wrap">
+          <button className="hud-btn" onClick={() => ui.set({ showPerf: !ui.get().showPerf })}>Perf line (F1)</button>
+          <button className="hud-btn" onClick={() => ui.set({ showStruct: !ui.get().showStruct })}>Structure HUD (F2)</button>
           <button className="hud-btn" onClick={() => ui.set({ showDebug: !showDebug })}>Debug (F3)</button>
           <button className="hud-btn" onClick={() => game.toggleRefCube()}>1.8m cube (Shift+F3)</button>
           <button className="hud-btn" onClick={() => game.toggleAudit()}>Geo audit (F4)</button>

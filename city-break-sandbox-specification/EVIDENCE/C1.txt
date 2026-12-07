@@ -1,0 +1,11 @@
+EVIDENCE/C1.txt - Gate G1: Upward BFS Root Identity & Moved-Debris Rule 2
+Timestamp: 2026-12-07T05:43:52.849Z
+Target: Harbour Annex (77 pcs, avgDegree=6.55, edges=252)
+Root labels: {"1":"north","2":"south"}
+Mid-span floor-0 slab roots BEFORE south cut: [1,2] (both north & south retained)
+Action: marked 3 south ground bearing wall segments moved=true (without deleting colliders)
+Mid-span floor-0 slab roots AFTER south moved: [1] (only north root ID kept)
+Unsupported U count: 27 | Surviving adjacent L count: 15 | Boundary roots R: [1]
+Rule 1 (geometric AABB graph, no physics contacts): VERIFIED
+Rule 2 (moved pieces supply zero load paths): VERIFIED
+Status: PASS (Gate G1 MEASURED)

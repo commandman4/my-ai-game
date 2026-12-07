@@ -508,7 +508,17 @@ function furniture(d: any) {
 function genDowntown(d: any) {
   claimFootprint(-150, -150, 18, 18, 2);
   recordBuildingFootprint(B.landmarkSpire(-150, -150));
+
+  // v5.0 Structural Proving Yard inside open central block (bi=3, bj=2 -> x:[10,90], z:[-90,-10])
+  claimFootprint(50, -50, 39, 39, 0.5);
+  recordBuildingFootprint(B.makeSoftStoryApartment(d.id, 30, -28, 5, 'Soft-Story Flats', { contractTag: 'two_charges' }));
+  recordBuildingFootprint(B.makeSchoolBuilding(d.id, 69, -40, 'Meridian School'));
+  recordBuildingFootprint(B.makeBrickLoadBearing(d.id, 69, -20, 5, 'Harbour Annex', { contractTag: 'direction' }));
+  recordBuildingFootprint(B.makeCoredTower(d.id, 29, -68, 6, 'Twin Tower A', { contractTag: 'match_a' }));
+  recordBuildingFootprint(B.makeCoredTower(d.id, 66, -68, 6, 'Twin Tower B', { contractTag: 'match_b' }));
+
   lotLoop(d, 2, 5, (cx, cz, w, h, bi, bj) => {
+    if (bi === 3 && bj === 2) return;
     if (bi === 1 && bj === 1) {
       safePlace(cx, cz, 2.4, 2.4, () => B.makeTree(d.id, cx, cz, 1.1));
       return;

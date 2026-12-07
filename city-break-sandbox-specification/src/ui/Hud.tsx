@@ -142,6 +142,7 @@ export function TopBar() {
             </span>
           </div>
           <div className="text-[11px] text-slate-300 mt-0.5">{ch.progress}/{ch.target} ({ch.goalLabel})</div>
+          {ch.failReason && <div className="text-[11px] text-rose-300 mt-0.5">{ch.failReason}</div>}
           <div className="w-full h-1.5 bg-white/10 rounded overflow-hidden mt-1">
             <div className="h-full bg-orange-400 transition-all" style={{ width: `${Math.min(100, (ch.progress / Math.max(1, ch.target)) * 100)}%` }} />
           </div>
@@ -206,19 +207,67 @@ export function VehicleHud() {
 
 export function Debug() {
   const showDebug = useUI((s) => s.showDebug);
+  const showPerf = useUI((s) => s.showPerf);
+  const showStruct = useUI((s) => s.showStruct);
+  const cutaway = useUI((s) => s.cutaway);
+  const afterReport = useUI((s) => s.afterReport);
+  const structInfo = useUI((s) => s.structInfo);
+  const errors = useUI((s) => s.errors || []);
   const p = useUI((s) => s.perf);
   const resp = useUI((s) => s.responderStage || 0);
   const locked = useUI((s) => !!s.spectacleLocked);
   const auditOn = useUI((s) => !!s.auditOn);
   const offenders = useUI((s) => s.auditOffenders || 0);
-  if (!showDebug) return null;
   return (
-    <div className="fixed left-2 top-28 z-30 glass rounded-lg px-3 py-2 text-[11px] leading-tight tabular-nums pointer-events-none">
-      <div>fps {p.fps.toFixed(0)} · {p.ms.toFixed(1)} ms · tier {p.tier}</div>
-      <div>bodies {p.bodies} · awake {p.active} · phys {p.physMs.toFixed(2)} ms</div>
-      <div>lod0 {p.lod0 ?? 0}/{p.lodTotal ?? 0} · calls {p.calls} · tris {(p.tris / 1000).toFixed(0)}k</div>
-      <div>particles {p.particles} · alert {resp}{locked ? ' (LOCKED)' : ''} · heap {p.mem.toFixed(0)} MB</div>
-      {auditOn && <div className="text-cyan-300">F4 audit: {offenders} offenders</div>}
-    </div>
+    <>
+      {showPerf && (
+        <div className="fixed left-2 top-[84px] z-30 bg-black/80 text-emerald-300 font-mono text-[11px] px-2.5 py-1 rounded border border-white/15 tabular-nums pointer-events-none">
+          med60 {(p.medFps ?? p.fps).toFixed(0)} fps | last {(p.lastTickMs ?? p.physMs).toFixed(2)} ms | awake {p.active}/1200 | fire {p.emitters ?? 0}/24 | heap {p.mem.toFixed(0)} MB
+        </div>
+      )}
+      {showStruct && structInfo && (
+        <div className="fixed left-2 top-[116px] z-30 bg-black/82 text-slate-100 font-mono text-[11px] leading-snug px-3 py-2 rounded-lg border border-cyan-400/35 max-w-[340px] tabular-nums pointer-events-none">
+          <div className="text-cyan-300 font-bold">{structInfo.name} ({structInfo.standing}/{structInfo.total})</div>
+          <div>COL {structInfo.counts[0]} · WALL {structInfo.counts[1]} · SLAB {structInfo.counts[2]} · CORE {structInfo.counts[3]} · FRM {structInfo.counts[4]}</div>
+          <div>unsup {structInfo.unsupported} · deg {structInfo.avgDegree} · gen {structInfo.gen}/3 · mode {structInfo.lastMode}</div>
+          <div>temp {structInfo.maxTemp} C ({structInfo.fireStage}) · min cond {structInfo.minCond}</div>
+          <div className="text-slate-300 truncate">
+            roots: {Object.entries(structInfo.byRoot || {}).map(([k, v]) => `${k}:${v}`).join(' ') || 'none'}
+          </div>
+        </div>
+      )}
+      {showDebug && (
+        <div className="fixed left-2 top-[224px] z-30 glass rounded-lg px-3 py-2 text-[11px] leading-tight tabular-nums pointer-events-none">
+          <div>fps {p.fps.toFixed(0)} · med60 {(p.medFps ?? p.fps).toFixed(0)} · {p.ms.toFixed(1)} ms · tier {p.tier}</div>
+          <div>bodies {p.bodies} · awake {p.active} · last {(p.lastTickMs ?? p.physMs).toFixed(2)} ms</div>
+          <div>lod0 {p.lod0 ?? 0}/{p.lodTotal ?? 0} · calls {p.calls} · tris {(p.tris / 1000).toFixed(0)}k</div>
+          <div>particles {p.particles} · fire {p.emitters ?? 0}/24 · alert {resp}{locked ? ' (LOCKED)' : ''} · heap {p.mem.toFixed(0)} MB</div>
+          {auditOn && <div className="text-cyan-300">F4 audit: {offenders} offenders</div>}
+        </div>
+      )}
+      {cutaway && (
+        <div className="fixed top-[84px] left-1/2 -translate-x-1/2 z-30 bg-black/82 border border-white/20 rounded-lg px-3 py-1 text-[10px] font-mono tracking-wider flex items-center gap-2.5 flex-wrap pointer-events-none">
+          <span className="text-white font-bold">CUTAWAY (TAB)</span>
+          <span style={{ color: '#eb3d2e' }}>COLUMN</span>
+          <span style={{ color: '#edad29' }}>BEARING WALL</span>
+          <span style={{ color: '#5c93c9' }}>SLAB</span>
+          <span style={{ color: '#e0f7fa' }}>CORE</span>
+          <span style={{ color: '#a875eb' }}>FRAME</span>
+          <span style={{ color: '#ff2edb' }}>UNSUPPORTED</span>
+          <span style={{ color: '#ffeb38' }}>WOULD FALL</span>
+        </div>
+      )}
+      {afterReport && (
+        <div className="fixed bottom-14 left-1/2 -translate-x-1/2 z-20 bg-black/80 text-slate-100 font-mono text-xs px-3.5 py-1.5 rounded-lg border border-white/15 pointer-events-none max-w-[92vw] truncate">
+          {afterReport}
+        </div>
+      )}
+      {errors.length > 0 && (
+        <div className="fixed left-2 bottom-2 z-50 bg-rose-950/92 text-rose-100 font-mono text-[11px] px-3 py-2 rounded-lg border border-rose-400/60 max-w-[420px] pointer-events-none">
+          <div className="font-bold text-rose-300">RUNTIME FAULT RING ({errors.length}/3)</div>
+          {errors.map((e: string, i: number) => <div key={i} className="truncate">{e}</div>)}
+        </div>
+      )}
+    </>
   );
 }

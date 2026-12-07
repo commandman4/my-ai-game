@@ -6,7 +6,7 @@ import { QUERY_PROJECTILE } from './groups';
 import { TOOL_BY_ID } from './config';
 import { fx } from './fx';
 import { audio } from './audio';
-import { boom, blast, sliceAt, ignite, damagePiece, dynamicInRadius } from './destruct';
+import { boom, blast, sliceAt, ignite, ignitePiece, extinguish, removePieceDirect, damagePiece, dynamicInRadius } from './destruct';
 import { queryStanding, cullPiece, setRaw, release, takeSnapshot, restoreSnapshot, W } from './pieces';
 import { addStat } from './stats';
 import { ui } from './store';
@@ -74,6 +74,48 @@ export const weapons: any = {
     weapons.charges.push({ kind, mesh: m, led, radius, power, t: 0, fuse: -1, x: m.position.x, y: m.position.y, z: m.position.z, piece: pc, ox, oy, oz });
     ui.set({ c4: weapons.charges.filter((c) => c.kind !== 'mine').length });
     audio.beep(520, 0.05);
+  },
+  fire_hammer(h) {
+    let target = h.piece;
+    if (!target) {
+      let bd = 1e9;
+      queryStanding(h.point.x, h.point.y, h.point.z, 3.5, (pc, d) => { if (d < bd) { bd = d; target = pc; } });
+    }
+    if (target && removePieceDirect(target, { cleanCut: false, src: 'hammer' })) {
+      fx.dust(target.cx, target.cy, target.cz, 0xbcb6aa, 6, 2.2, 2.0, 1.0);
+      audio.thump(0.32, 95);
+    }
+  },
+  fire_shaped(h) {
+    let target = h.piece;
+    if (!target) {
+      let bd = 1e9;
+      queryStanding(h.point.x, h.point.y, h.point.z, 4.0, (pc, d) => { if (d < bd) { bd = d; target = pc; } });
+    }
+    if (target && removePieceDirect(target, { cleanCut: true, src: 'shaped' })) {
+      fx.sparks(target.cx, target.cy, target.cz, 12, 10, 0xffe49a);
+      fx.dust(target.cx, target.cy, target.cz, 0xc8c0b4, 8, 2.6, 2.8, 0.8);
+      audio.explosion(0.35, 0);
+    }
+  },
+  fire_incendiary(h) {
+    let target = h.piece;
+    if (!target) {
+      let bd = 1e9;
+      queryStanding(h.point.x, h.point.y, h.point.z, 5.0, (pc, d) => { if (d < bd) { bd = d; target = pc; } });
+    }
+    if (target) {
+      const em = ignitePiece(target, 'incendiary', 95, 45);
+      if (em) {
+        fx.sparks(target.cx, target.cy, target.cz, 10, 6, 0xff9a2a);
+        audio.whoosh(0.35, 850, 0.25);
+      }
+    } else {
+      ignite(h.point.x, h.point.y, h.point.z, 'incendiary');
+    }
+  },
+  fire_extinguisher(h, r) {
+    extinguish(h.point.x, h.point.y, h.point.z, Math.max(8, r || 10), 240);
   },
   fire_tnt(h, r, p) { weapons.placeCharge('tnt', h, r, p); },
   fire_c4(h, r, p) { weapons.placeCharge('c4', h, r, p); },

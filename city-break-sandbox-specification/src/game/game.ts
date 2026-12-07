@@ -12,8 +12,12 @@ import { ui, persist, savePersist, wipe } from './store';
 import { fx } from './fx';
 import { audio } from './audio';
 import { buildCity, city } from './city';
-import { W, updatePieces, resetPieces, streamBuildings } from './pieces';
-import { initDestruct, updateDestruct, resetDestruct } from './destruct';
+import { W, updatePieces, resetPieces, streamBuildings, setCutaway, setGhostPieces } from './pieces';
+import { initDestruct, updateDestruct, updateThermal, resetDestruct, getThermalStats } from './destruct';
+import {
+  STRUCT_CFG, ERRORS, installErrorRing, onErrorRing, guardedTick, resetGuardedSystems,
+  updateHesitation, resetHesitation, predictRemoval, structureSummary,
+} from './structure';
 import { weapons } from './weapons';
 import { disasters } from './disasters';
 import { vehicles } from './vehicles';
@@ -67,6 +71,11 @@ export const game: any = {
 
   async init(canvas: HTMLCanvasElement) {
     try {
+      installErrorRing();
+      onErrorRing(() => ui.set({ errors: ERRORS.slice() }));
+      bus.on('after_report', (e: any) => {
+        if (e?.report) ui.set({ afterReport: e.report });
+      });
       G.settings = ui.get().settings;
       ui.set({ bootError: '', loadMsg: 'Starting physics…' });
       await initPhysics();
@@ -239,6 +248,7 @@ export const game: any = {
   stopChallenge() { challenges.stop(); },
   jumpToDistrict(id: string) {
     const spots: Record<string, [number, number, number]> = {
+      proving: [49, -46, 115],
       downtown: [0, -150, 320], spire: [0, -600, 340], harbour: [580, -340, 420],
       old: [-150, 150, 260], industrial: [380, 150, 380], residential: [-600, 0, 380],
       airport: [-600, -560, 440], riverford: [0, 410, 460],
@@ -267,12 +277,13 @@ export const game: any = {
     pvt.exit(false, false); pvt.reset();
     director.reset();
     vehicles.clearAll(); weapons.reset(); disasters.reset();
-    resetPieces(); resetDestruct(); fx.reset(); city.resetGround();
+    resetPieces(); resetDestruct(); resetHesitation(); resetGuardedSystems(); fx.reset(); city.resetGround();
+    game._lastHoverPiece = null; game._predMode = 'NONE'; game._predCount = 0;
     if (G.scene && ui.get().auditOn) clearAuditMarkers(G.scene);
     vehicles.initTraffic(); peds.reset(); feed.clear();
     challenges.stop();
     resetSession();
-    ui.set({ vehicle: null, c4: 0, snapshots: 0, responderStage: 0, spectacleLocked: false, bridgesIntact: city.bridges.length, auditOn: false });
+    ui.set({ vehicle: null, c4: 0, snapshots: 0, responderStage: 0, spectacleLocked: false, bridgesIntact: city.bridges.length, auditOn: false, cutaway: false, afterReport: '' });
     G.thermal = false; G.flash = 0;
     addStat('resets');
     game.cam.setChase(false);
@@ -410,9 +421,12 @@ export const game: any = {
       }
       if (scr !== 'none') return;
       if (k === 'Space' && tag === 'BUTTON') return;
-      if (['Space', 'ArrowUp', 'ArrowDown', 'F3', 'F4', 'Backspace'].includes(k)) e.preventDefault();
+      if (['Space', 'ArrowUp', 'ArrowDown', 'Tab', 'F1', 'F2', 'F3', 'F4', 'Backspace'].includes(k)) e.preventDefault();
       I.keys.add(k);
       if (e.repeat) return;
+      if (k === 'Tab') { setCutaway(true); ui.set({ cutaway: true }); game._lastHoverPiece = undefined; return; }
+      if (k === 'F1') { ui.set({ showPerf: !ui.get().showPerf }); return; }
+      if (k === 'F2') { ui.set({ showStruct: !ui.get().showStruct }); return; }
       if (pvt.v && pvt.key(k)) return;
       if (k === 'KeyG') { game.detonate(); return; }
       if (k === 'KeyZ') { game.toggleSlow(); return; }
@@ -424,10 +438,18 @@ export const game: any = {
       if (pvt.v) return;
       if (k === 'Space') { if (game.pick) game.cam.focus(game.pick.point); }
       else if (k === 'KeyC') { game.cam.cinematic(); game.setSettings({ tod: 'dusk' }); }
-      else if (k.startsWith('Digit')) { const n = +k.slice(5) - 1; const list = ['tnt', 'c4', 'mine', 'rocket', 'crane', 'missile', 'nuke', 'tunneler', 'levitator']; if (list[n]) game.selectTool(list[n]); }
+      else if (k.startsWith('Digit')) { const n = +k.slice(5) - 1; const list = ['hammer', 'shaped', 'incendiary', 'extinguisher', 'tnt', 'c4', 'rocket', 'missile', 'nuke']; if (list[n]) game.selectTool(list[n]); }
     }, sig);
-    window.addEventListener('keyup', (e) => { I.keys.delete(e.code); }, sig);
-    window.addEventListener('blur', () => { I.keys.clear(); I.left = I.right = false; if (game.laserActive) { weapons.laserEnd(); game.laserActive = false; } }, sig);
+    window.addEventListener('keyup', (e) => {
+      I.keys.delete(e.code);
+      if (e.code === 'Tab' && W.cutaway) { setCutaway(false); ui.set({ cutaway: false }); game._lastHoverPiece = undefined; }
+    }, sig);
+    window.addEventListener('blur', () => {
+      I.keys.clear(); I.left = I.right = false;
+      if (W.cutaway) { setCutaway(false); ui.set({ cutaway: false }); }
+      if (W.ghostSet.size) setGhostPieces([]);
+      if (game.laserActive) { weapons.laserEnd(); game.laserActive = false; }
+    }, sig);
   },
   click(hit) {
     if (!hit) return;
@@ -450,35 +472,59 @@ export const game: any = {
     game.timeScaleGoal = scr === 'none' || scr === 'title' ? (ui.get().slowmo ? 0.15 : 1) : 0;
     G.timeScale += (game.timeScaleGoal - G.timeScale) * (1 - Math.exp(-rawDt / 0.07));
     if (Math.abs(G.timeScale - game.timeScaleGoal) < 0.003) G.timeScale = game.timeScaleGoal;
-    const dt = rawDt * G.timeScale;
+    // Non-nesting 200 ms hesitation clock (runs strictly on rawDt, V6 6.7)
+    const hesScale = scr === 'none' ? updateHesitation(rawDt) : 1.0;
+    const effScale = G.timeScale * hesScale;
+    const dt = rawDt * effScale;
     G.dt = dt; G.real += rawDt;
     const I = game.I, cam = game.cam;
     if (scr === 'title') cam.goalYaw += rawDt * 0.06;
     if (scr === 'none') cam.keys(rawDt, I.keys);
     game.updatePick();
+    // Aim-change prediction ghost (runs ONLY when hovered piece or tool changes, never every frame)
+    const curTool = ui.get().tool;
+    const wantGhost = scr === 'none' && !pvt.v && (W.cutaway || curTool === 'hammer' || curTool === 'shaped' || curTool === 'tnt' || curTool === 'c4');
+    const hp = wantGhost && game.pick?.piece && game.pick.piece.state === 0 ? game.pick.piece : null;
+    if (hp !== game._lastHoverPiece) {
+      game._lastHoverPiece = hp;
+      if (hp && hp.b && hp.b.pieces.length <= 260) {
+        const pred = predictRemoval(hp.b, hp);
+        game._predMode = pred.mode;
+        game._predCount = pred.wouldFall.length;
+        setGhostPieces(pred.wouldFall);
+      } else {
+        game._predMode = 'NONE';
+        game._predCount = 0;
+        if (W.ghostSet.size) setGhostPieces([]);
+      }
+    }
     // laser follows cursor while held
     if (game.laserActive && game.pick) weapons.laserMove(game.pick.point);
     if (dt > 0) {
       G.time += dt;
-      pvt.tick(dt, I);
+      guardedTick('pvt', () => pvt.tick(dt, I));
       G.playerSpeed = pvt.v ? Math.abs(pvt.v.spd || pvt.v.speed || (pvt.v.vel ? pvt.v.vel.length() : 0)) : 0;
-      weapons.update(dt); disasters.update(dt);
-      vehicles.update(dt); peds.update(dt);
-      director.update(dt, G.camera);
+      guardedTick('weapons', () => { weapons.update(dt); disasters.update(dt); });
+      guardedTick('traffic', () => { vehicles.update(dt); peds.update(dt); director.update(dt, G.camera); });
       // Stream LOD0 <-> LOD1 buildings smoothly around camera focus w/ hysteresis
       const f = G.focus || _zero;
       const tier = QUALITY_TIERS[game.tierIdx];
       streamBuildings(f.x, f.z, WORLD.stream.maxOpsPerFrame, tier.promoteDist, tier.demoteDist);
-      // physics: fixed rate, scaled sim step
+      // physics: fixed rate, scaled sim step (with non-nesting hesitation)
       game.acc = (game.acc || 0) + rawDt;
       const h = WORLD.step;
       let steps = 0;
       const p0 = performance.now();
-      while (game.acc >= h && steps < 3) { game.acc -= h; phys.world.timestep = h * Math.max(0.05, G.timeScale); phys.world.step(); steps++; }
+      while (game.acc >= h && steps < 3) { game.acc -= h; phys.world.timestep = h * Math.max(0.05, effScale); phys.world.step(); steps++; }
       if (steps === 3) game.acc = 0;
-      if (steps > 0) game.physMs = lerp(game.physMs, (performance.now() - p0) / steps, 0.1);
-      updatePieces(dt); updateDestruct();
-      atmosphere.update(dt, f, fx, (bx, bz) => weapons.lightning(bx, 1, bz, 48, 'lightning', 8, 22, 1.3));
+      if (steps > 0) {
+        game.lastTickMs = (performance.now() - p0) / steps;
+        game.physMs = lerp(game.physMs, game.lastTickMs, 0.1);
+      }
+      // Thermal clock runs strictly on RAW dt (100 ms fixed accumulator, catch-up clamped to 0.50 s)
+      guardedTick('thermal', () => { if (scr === 'none') updateThermal(rawDt); });
+      guardedTick('pieces', () => { updatePieces(dt); updateDestruct(); });
+      guardedTick('atmo', () => atmosphere.update(dt, f, fx, (bx, bz) => weapons.lightning(bx, 1, bz, 48, 'lightning', 8, 22, 1.3)));
       challenges.update(dt, session.damage || 0);
       fx.update(dt, G.camera, G.pixH || window.innerHeight);
     } else fx.update(0, G.camera, G.pixH || window.innerHeight);
@@ -494,8 +540,12 @@ export const game: any = {
     } else rt.visible = false;
     const lab = document.getElementById('cursor-label');
     if (lab) {
-      if (t && scr === 'none' && !pvt.v && game.hasPointer) { lab.style.display = 'block'; lab.style.transform = `translate(${game.mx + 16}px, ${game.my + 14}px)`; lab.textContent = `${t.name}  ${(persist.power[tool] || 1).toFixed(2)}x`; }
-      else lab.style.display = 'none';
+      if (t && scr === 'none' && !pvt.v && game.hasPointer) {
+        const predTxt = game._predCount > 0 ? `  -> ${game._predMode} (${game._predCount})` : '';
+        lab.style.display = 'block';
+        lab.style.transform = `translate(${game.mx + 16}px, ${game.my + 14}px)`;
+        lab.textContent = `${t.name}  ${(persist.power[tool] || 1).toFixed(2)}x${predTxt}`;
+      } else lab.style.display = 'none';
     }
     const fl = document.getElementById('flash'); if (fl) fl.style.opacity = String(Math.min(1, G.flash || 0));
     // thermal crossfade (300 ms)
@@ -545,14 +595,45 @@ export const game: any = {
         else if (game.highT > 10 && game.tierIdx > 0) { game.tierIdx--; game.highT = 0; game.tierChanges.push(now); console.info('[quality] step up ->', QUALITY_TIERS[game.tierIdx].name); game.applySettings(); }
       }
     }
-    if (game.perfAcc > 0.5) {
+    if (game.perfAcc > 0.25) {
       game.perfAcc = 0;
+      const tail60 = fr.slice(-60).sort((a, b) => a - b);
+      const medMs = tail60.length ? tail60[tail60.length >> 1] : 16.67;
+      const medFps = medMs > 0.01 ? 1000 / medMs : 0;
       let sorted = 0; for (const v of fr) sorted += v;
       const mean300 = fr.length > 0 ? sorted / fr.length : 0;
       const info = G.renderer.info;
       const fps = avg > 0.01 ? 1000 / avg : 0;
-      game.metrics = { fps, ms: avg, ms300: mean300, frameWork: ms, calls: info.render.calls, tris: info.render.triangles, geos: info.memory.geometries, tex: info.memory.textures, bodies: phys.world.bodies.len(), colliders: phys.world.colliders.len(), awake: W.awake, dyn: W.dynCount, physMs: game.physMs, heap: performance.memory ? performance.memory.usedJSHeapSize / 1048576 : 0, particles: fx.count(), tier: QUALITY_TIERS[game.tierIdx].name };
-      if (ui.get().showDebug) { const m = game.metrics; ui.set({ perf: { fps: m.fps, ms: m.ms, bodies: m.bodies, active: m.awake, calls: m.calls, tris: m.tris, tier: m.tier, physMs: m.physMs, mem: m.heap, particles: m.particles, lod0: W.promotedCount, lodTotal: W.buildings.length } }); }
+      const th = getThermalStats();
+      game.metrics = {
+        fps, medFps, ms: avg, lastTickMs: game.lastTickMs || ms, ms300: mean300, frameWork: ms,
+        calls: info.render.calls, tris: info.render.triangles, geos: info.memory.geometries, tex: info.memory.textures,
+        bodies: phys.world.bodies.len(), colliders: phys.world.colliders.len(), awake: W.awake, dyn: W.dynCount,
+        emitters: th.emitters, maxTemp: th.maxTemp,
+        physMs: game.physMs, heap: performance.memory ? performance.memory.usedJSHeapSize / 1048576 : 0,
+        particles: fx.count(), tier: QUALITY_TIERS[game.tierIdx].name,
+      };
+      const st = ui.get();
+      // Auto-fade one-line diegetic after-report after 6 seconds
+      if (st.afterReport && G.real - (W.lastReportAt || -99) > 6.5) ui.set({ afterReport: '' });
+      if (st.showDebug || st.showPerf) {
+        const m = game.metrics;
+        ui.set({ perf: { fps: m.fps, medFps: m.medFps, ms: m.ms, lastTickMs: m.lastTickMs, bodies: m.bodies, active: m.awake, emitters: m.emitters, calls: m.calls, tris: m.tris, tier: m.tier, physMs: m.physMs, mem: m.heap, particles: m.particles, lod0: W.promotedCount, lodTotal: W.buildings.length } });
+      }
+      if (st.showStruct) {
+        // Inspect hovered building, else nearest LOD0 building to camera focus
+        let tb = game.pick?.piece?.b || null;
+        if (!tb) {
+          const fc = G.focus || _zero;
+          let bd = 1e9;
+          for (const b of W.buildings) {
+            if (b.lod !== 0 || b.kind !== 'building') continue;
+            const d = Math.hypot(b.cx - fc.x, b.cz - fc.z);
+            if (d < bd) { bd = d; tb = b; }
+          }
+        }
+        ui.set({ structInfo: structureSummary(tb) });
+      }
     }
   },
 };

@@ -8,7 +8,18 @@ let noise: AudioBuffer;
 let voices = 0;
 const MAXV = 24;
 let rumbleSrc: AudioBufferSourceNode, rumbleGain: GainNode, rumbleFilt: BiquadFilterNode;
+let massOsc: OscillatorNode, massFilt: BiquadFilterNode, massGain: GainNode;
 let rumbleHintLvl = 0, rumbleHintT = 0;
+let impactStamps: number[] = [];
+const IMPACT_CAP = 8; // max 8 impact/spall events per second (V6 6.17; drop excess, never delay)
+let wasMajorCollapse = false;
+
+function allowImpact(now: number): boolean {
+  while (impactStamps.length && now - impactStamps[0] > 1.0) impactStamps.shift();
+  if (impactStamps.length >= IMPACT_CAP) return false;
+  impactStamps.push(now);
+  return true;
+}
 
 function releaseVoice(node: AudioScheduledSourceNode, count = 1, fallbackMs = 1500) {
   let done = false;
@@ -46,12 +57,18 @@ export const audio = {
     verb.buffer = ir;
     verbSend = ctx.createGain(); verbSend.gain.value = 0.35;
     verbSend.connect(verb); verb.connect(sfxBus);
-    // the one collapse voice
+    // the one continuous collapse voice (noise rumble + low sawtooth mass voice, 5 anti-click laws)
     rumbleSrc = ctx.createBufferSource(); rumbleSrc.buffer = noise; rumbleSrc.loop = true;
     rumbleFilt = ctx.createBiquadFilter(); rumbleFilt.type = 'lowpass'; rumbleFilt.frequency.value = 220;
-    rumbleGain = ctx.createGain(); rumbleGain.gain.value = 0;
+    rumbleGain = ctx.createGain(); rumbleGain.gain.value = 0.0001;
     rumbleSrc.connect(rumbleFilt); rumbleFilt.connect(rumbleGain); rumbleGain.connect(sfxBus);
     rumbleSrc.start();
+
+    massOsc = ctx.createOscillator(); massOsc.type = 'sawtooth'; massOsc.frequency.value = 38;
+    massFilt = ctx.createBiquadFilter(); massFilt.type = 'lowpass'; massFilt.frequency.value = 180;
+    massGain = ctx.createGain(); massGain.gain.value = 0.0001;
+    massOsc.connect(massFilt); massFilt.connect(massGain); massGain.connect(comp);
+    massOsc.start();
   },
   setVolume(v: number) {
     audio.volume = v;
@@ -74,26 +91,85 @@ export const audio = {
       releaseVoice(o, 1, 300);
     }
   },
-  // collapse rumble driven by one number (moving piece count)
+  // collapse rumble + continuous sawtooth mass voice driven by moving piece count (V6 6.8)
   setCollapse(n: number) {
     if (!ctx) return;
     const paused = !audio.enabled || G.timeScale <= 0.003;
-    const lvl = paused ? 0 : Math.min(1, Math.max(n / 300, rumbleHintLvl));
+    const norm = paused ? 0 : Math.min(1, n / 180);
+    const lvl = paused ? 0 : Math.min(1, Math.max(n / 240, rumbleHintLvl));
     rumbleHintLvl *= 0.4;
     if (rumbleHintLvl < 0.01) rumbleHintLvl = 0;
     const t = ctx.currentTime;
+    // Detect transition from major collapse (>24 pieces) to settled -> 800 ms quiet-after (V2 10.5)
+    if (n >= 24) wasMajorCollapse = true;
+    else if (wasMajorCollapse && n <= 2 && !paused) {
+      wasMajorCollapse = false;
+      audio.quietAfter(800);
+    }
     rumbleGain.gain.cancelScheduledValues(t);
-    rumbleGain.gain.setTargetAtTime(lvl * 0.55, t, paused ? 0.06 : 0.12);
+    rumbleGain.gain.setValueAtTime(Math.max(0.0001, rumbleGain.gain.value), t);
+    rumbleGain.gain.setTargetAtTime(Math.max(0.0001, lvl * 0.52), t, paused ? 0.06 : 0.12);
     rumbleFilt.frequency.setTargetAtTime(Math.max(40, (160 + lvl * 380) * Math.max(0.15, G.timeScale)), t, 0.2);
     rumbleSrc.playbackRate.setTargetAtTime(Math.max(0.2, G.timeScale), t, 0.1);
+    if (massGain && massOsc && massFilt) {
+      massOsc.frequency.setTargetAtTime((38 + 26 * norm) * Math.max(0.35, G.timeScale), t, 0.12);
+      massFilt.frequency.setTargetAtTime(180 + 900 * norm, t, 0.12);
+      massGain.gain.cancelScheduledValues(t);
+      massGain.gain.setValueAtTime(Math.max(0.0001, massGain.gain.value), t);
+      massGain.gain.setTargetAtTime(0.0001 + norm * 0.28, t, paused ? 0.06 : 0.14);
+    }
+  },
+  // Pre-collapse structural creak: ducks weapon bus -3 dB (V2 10.4)
+  creak(dur = 0.55) {
+    if (!ctx || !audio.enabled || voices >= MAXV) return;
+    const t = ctx.currentTime;
+    audio.duck(3, dur * 1000);
+    voices++;
+    const o = ctx.createOscillator(); o.type = 'sawtooth';
+    o.frequency.setValueAtTime(62 + Math.random() * 18, t);
+    o.frequency.exponentialRampToValueAtTime(36, t + dur);
+    const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 240; f.Q.value = 3.2;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.22, t + 0.06);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(f); f.connect(g); g.connect(comp);
+    o.start(t); o.stop(t + dur + 0.06);
+    releaseVoice(o, 1, (dur + 0.25) * 1000);
+  },
+  // 800 ms quiet-after breath when a major collapse settles (V2 10.5)
+  quietAfter(ms = 800) {
+    if (!ctx || !master) return;
+    const t = ctx.currentTime;
+    const base = Math.max(0.0001, audio.volume * 0.8);
+    master.gain.cancelScheduledValues(t);
+    master.gain.setValueAtTime(Math.max(0.0001, master.gain.value), t);
+    master.gain.exponentialRampToValueAtTime(Math.max(0.0001, base * 0.42), t + 0.08);
+    master.gain.exponentialRampToValueAtTime(base, t + ms / 1000);
+  },
+  // Dry crisp thermal concrete spalling pop (rate-limited to 8/s)
+  spallPop() {
+    if (!ctx || !audio.enabled || voices >= MAXV) return;
+    const t = ctx.currentTime;
+    if (!allowImpact(t)) return;
+    voices++;
+    const src = ctx.createBufferSource(); src.buffer = noise;
+    const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1900 + Math.random() * 1400; f.Q.value = 2.4;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.14, t + 0.003);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.045);
+    src.connect(f); f.connect(g); g.connect(sfxBus);
+    src.start(t, Math.random()); src.stop(t + 0.11);
+    releaseVoice(src, 1, 250);
   },
   duck(db = 6, ms = 800) {
     if (!ctx) return;
-    const t = ctx.currentTime, g = Math.pow(10, -db / 20);
+    const t = ctx.currentTime, g = Math.max(0.0001, Math.pow(10, -db / 20));
     sfxBus.gain.cancelScheduledValues(t);
-    sfxBus.gain.setValueAtTime(sfxBus.gain.value, t);
-    sfxBus.gain.linearRampToValueAtTime(g, t + 0.05);
-    sfxBus.gain.linearRampToValueAtTime(1, t + ms / 1000 + 0.2);
+    sfxBus.gain.setValueAtTime(Math.max(0.0001, sfxBus.gain.value), t);
+    sfxBus.gain.linearRampToValueAtTime(g, t + 0.04);
+    sfxBus.gain.linearRampToValueAtTime(1, t + ms / 1000 + 0.18);
   },
   explosion(power = 1, delay = 0) {
     if (!ctx || !audio.enabled || voices > MAXV - 2) return;

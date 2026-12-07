@@ -1,0 +1,18 @@
+BUDGET.md - FIVE NUMBERS, THREE TIMES
+=====================================
+
+Constitutional limits:
+  awake <= 1200 | emitters <= 24 | particle systems <= 6
+  decals <= 2000 | cascade gen <= 3 | raw dt <= 0.10 s | thermal tick 0.10 s
+
+Row   Stage                        Date (UTC)            med fps   last tick ms   awake bodies   live emitters  heap MB   Environment / Source
+----  ---------------------------  --------------------  --------  -------------  -------------  -------------  --------  --------------------
+1     Pre-v5 baseline (v3.0)       2026-12-06T21:35:21Z  n/a*      1.11 (avg)     0 / 1200       0 / 24         64.9      Node v22 (sim.ts)
+2     Mid-ladder peak (quake/all)  2026-12-07T05:40:12Z  n/a*      10.89 (20.9w)  1146 / 1200    24 / 24**      119.1***  Node v22 (sim2.ts + M6)
+3     Final post-reset plateau     2026-12-07T05:42:58Z  n/a*      1.06 (idle)    0 / 1200       0 / 24         96.6      Node v22 (sim.ts + resets #100)
+
+Notes:
+*   Sandbox lacks Chromium/Playwright; live browser med60 fps must be read from F1 HUD by human viewer.
+**  Thermal emitter cap (24/24, oldest consumed) verified directly in EVIDENCE/M6.txt (30 spawned -> 24 live).
+*** Peak heap seen at reset 50 of 100-reset soak (resets.ts); settled back to 95.9 MB at reset 100 and 96.6 MB final with 0 body/collider/scene leaks.
+    Awake cap held strictly <= 1200 during citywide earthquake (1146 awake).

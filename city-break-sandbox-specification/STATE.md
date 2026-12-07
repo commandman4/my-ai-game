@@ -1,17 +1,26 @@
-# STATE.md — CITY BREAK Total Overhaul v3.0 Block Tracker
+STATE.md - CURRENT CANONICAL PROJECT STATE
+==========================================
 
-Started: `2026-12-06T20:58:30Z` · Completed: `2026-12-06T21:35:21Z` (Elapsed: `0h36m`)
-Branch: `arena/8fbbbf7f-my-ai-game` (base commit `0d8ff17`, pre-v3.0 `f73c80d` / PR #1 `596b0ad`).
+Updated: 2026-12-07T05:44:44Z
+Branch: arena/8fbbbf7f-my-ai-game
+Deliverable: city-break-sandbox-specification/dist/index.html
+P1 Decision: integrate_into_v3 (retained 3.24 km^2 world + integrated v5.0 spine)
 
-| Block | Deliverable | Status | Key Verification |
-|---|---|---|---|
-| **B1** | Baseline snapshot & G1–G7 deformity audit | **COMPLETE** | `BASELINE.md`, `src/game/audit.ts`; baseline = **63 offenders** (`54 badBases`, `9 overlaps`) across 8,410 pieces. |
-| **B2** | **D1** Physics / projectile collision filtering & self-hit elimination | **COMPLETE** | `src/game/groups.ts` (`packGroups`, high-16 membership verified vs Rapier `0.21.0`), `EXCLUDE_SENSORS`, `ensureMuzzleClear`, `canDetonate`, owner exclusions. `test.ts`: 5 armed vehicles × 600 ticks = **0 self-damage** + armed wall-hit negative test PASS. |
-| **B3** | **D2** 9× world (`1800×1800 m` = `3.24 km²`), 8 districts, 7 bridges, LOD streaming | **COMPLETE** | `16,718` pieces, `1,246` buildings, `8` districts, `7` destructible bridges, `39` graph nodes / `64` edges; `promoteDist=460 / demoteDist=620`; `461` promoted / `8,376` active colliders at `(0,0)`. |
-| **B4** | **D3** Geometry audit remediation & F4 wireframe overlay | **COMPLETE** | Two consecutive full-world (`promoteAll()`) audits (`v3-final-1`, `v3-final-2`): **0 offenders** (`63 → 0`). Live `F4` wireframe toggle + `Shift+F3` 1.8 m reference cube wired in `game.ts` & Settings. |
-| **B5** | **D4** Headless procedural PBR textures & triplanar shader | **COMPLETE** | `src/game/textures.ts`: seeded `Uint8Array` `DataArrayTexture` (6 building layers) + ground asphalt `DataTexture`, `64 texels/m`, `5.25 MB` base / `7.00 MB` w/ mipmaps (`<= 32 MB`), 3-octave `fbm` (`188.6 ms` gen). View-space normal mapping via `viewMatrix` in `pieces.ts`. |
-| **B6** | **D5** Atmosphere, sky dome, PMREM, weather gameplay mods, FX & camera | **COMPLETE** | `src/game/atmosphere.ts` (`dawn`/`noon`/`dusk`, `clear`/`rain`/`storm`, rain streaks, storm lightning, `FogExp2`, gradient sky dome, `PMREMGenerator`). `fx.ts`: `4,800` pooled particles, 3 distinct shake curves (`recoil`/`explosion`/`rumble`), aftermath smoke/ember plumes. `camera.ts`: `near=0.6`, `far=4800`, dynamic speed/blast FOV. |
-| **B7** | **D6** Traffic FSM, 160-ped crowd, bridge rerouting & AI Director | **COMPLETE** | `vehicles.ts`: 60 vehicles, 5-state FSM, 2 s headway, river-crossing commuters, live reroute via `city.findRoute`. `peds.ts`: 160 peds (`1.8 m` scale), 4-state flee FSM. `ai.ts`: 3-stage escalation, off-screen road spawns (**0 frustum spawns**), belief tracking, retreat `<35%` HP, toggleable `settings.combat`, `spectacleLocked`. |
-| **B8** | Content & UI: 4 new tools, Grand Spire, TOD/weather, 12 seeded challenges | **COMPLETE** | `crane`, `tunneler`, `levitator`, `reverser` (3-snapshot ring buffer); `The Grand Spire` (`142 m`, indestructible core, hollowable shell); `src/game/challenges.ts` (12 seeded challenges); `Hud.tsx` & `Screens.tsx` updated (TOD/weather pills, district fast-travel, challenges screen, undo/bridges/alert badges, settings toggles). |
-| **B9** | Full verification battery (`typecheck`, `build`, `test`, `sim`, `sim:all`, `sim:resets`, audits, hysteresis) | **COMPLETE** | `typecheck` PASS; `build` PASS (`5,356.05 kB` / `1,938.44 kB` gz); `test` **29/29 PASS**; `sim` PASS; `sim:all` PASS; `sim:resets` **100/100 PASS**; audits `0/0`; tier hysteresis verified. |
-| **B10** | Documentation reports & live preview refresh | **COMPLETE** | Updated `BASELINE.md`, `STATE.md`, `RESEARCH.md`, `DESIGN_NOTES.md`, `MEASUREMENTS.md`, `HONESTY_REPORT.md`; preview server restarted on rebuilt `dist/index.html`. |
+LADDER POSITION
+- Completed (MEASURED in headless Node): M0, M1, M2 (G1), M3 (C2), M4 (G2), M6, M7 (numeric), M8, M9 docs
+- Open (requires human browser viewer): M5 / Gate G3 (silent visual naming), Gate G4 (fresh human contract read), Gate G5 browser sign-off
+- Gated / Out of Scope: Volume 4 Mythic Layer (P4)
+
+WORLD & BUNDLE NUMBERS
+- Buildings: 1,367 (incl. 5 Proving Yard structures inside Downtown block 3,2)
+- Pieces:    17,089 (roles: COL=985 WALL=8863 SLAB=5623 CORE=166 FRM=1452)
+- Colliders: 8,609 initial static (8,669 w/ 60 traffic vehicles)
+- Gravity:   -9.81 m/s^2
+- Bundle:    5,400.78 kB raw / 1,953.96 kB gzip (70 modules, 0 external URLs)
+- Tests:     39/39 PASS | sim PASS | sim:all PASS | sim:resets 100/100 PASS
+- Audit:     0 / 0 offenders (initial window & full promoteAll)
+- Constitutional caps: awake peak 1146 <= 1200 | emitters <= 24 | cascade gen <= 3
+
+NEXT ACTION
+Human opens local live preview (:4173) to run the Section 6 browser checklist
+in SESSION_REPORT.md (G3 silent visual mode check, G4 contract brief read, Web Audio ear check).

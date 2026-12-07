@@ -25,11 +25,11 @@ export const SCALE_TABLE = {
 
 export const WORLD = {
   size: 1800, // 1800 x 1800 m = 3.24 km² (9.0x pre-v3.0 0.36 km²)
-  gravity: -17,
+  gravity: -9.81, // v5.0 Appendix F: true Earth gravity (never tweaked up)
   step: 1 / 60,
   maxDt: 0.1,
   cell: 12, // spatial hash cell size for standing pieces
-  debrisCap: 1400, // dynamic piece cap (individual + compound children)
+  debrisCap: 1200, // constitutional awake/dynamic piece budget (V6 6.17)
   fixedFloorH: 3.2,
   slabT: 0.45,
   water: { x0: 320, x1: 900, z0: -900, z1: -440, floor: -4, level: -0.5 },
@@ -89,6 +89,10 @@ export const CATS: { id: ToolCat; name: string }[] = [
 
 // radius (m) and power are the 1.0x values. The power slider scales both (and fragment spread).
 export const TOOLS: any[] = [
+  { id: 'hammer', name: 'Hammer', cat: 'placed', radius: 3, power: 1, desc: 'Removes one structural member cleanly. Cladding has no structural effect.', best: 'testing support paths, reading roles', worst: 'wide blocks', icon: 'M14 4l6 6-3 3-6-6zM11 7L3 15l2 2 8-8zM5 17l-2 4 4-2' },
+  { id: 'shaped', name: 'Shaped Charge', cat: 'placed', radius: 3.5, power: 1, desc: 'Clean directional cut through a single beam, column, or wall segment.', best: 'precision notches, lean-to hinges', worst: 'open ground', icon: 'M12 3l8 16H4zM12 9v5M12 16h.01' },
+  { id: 'incendiary', name: 'Incendiary', cat: 'placed', radius: 4, power: 1, desc: 'Ignites a structural member on the 100 ms thermal clock (4 stages, spalling).', best: 'weakening columns over time', worst: 'instant drops', icon: 'M12 2c2 4 6 6 6 11a6 6 0 1 1-12 0c0-3 2-5 3-7 0 2 1 3 2 3 0-3 0-5 1-7z' },
+  { id: 'extinguisher', name: 'Extinguisher', cat: 'placed', radius: 10, power: 1, desc: 'Quenches fire and removes heat. Restores zero structural condition.', best: 'stopping fire before stage 4', worst: 'repairing damage', icon: 'M9 7h6v13H9zM11 4h2v3h-2zM13 5h5l2 2M6 10l3-2' },
   { id: 'tnt', name: 'TNT', cat: 'placed', radius: 13, power: 95, desc: 'Place a charge. Detonate with the button, or hit it.', best: 'a small target, precisely', worst: 'an entire block', icon: 'M5 8h14v10H5zM9 5h6v3H9zM12 2v3M8 12h8M8 15h8' },
   { id: 'c4', name: 'C4', cat: 'placed', radius: 12, power: 90, desc: 'Sticky charges. One button fires them all in a cascade.', best: 'a planned multi-point hit', worst: 'a moving target', icon: 'M4 9h16v8H4zM7 12h4v2H7zM15 11v4M13 13h4M12 9V5l3-2' },
   { id: 'mine', name: 'Mine', cat: 'placed', radius: 11, power: 85, desc: 'Triggers on contact. Directional blast upward.', best: 'traffic, chokepoints', worst: 'structures', icon: 'M4 16h16l-2-4H6zM12 12V7M9 8l3-2 3 2M3 19h18' },
