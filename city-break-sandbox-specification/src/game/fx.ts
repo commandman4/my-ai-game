@@ -1,56 +1,138 @@
 // @ts-nocheck
 import * as THREE from 'three';
 import { G, rnd, clamp, _c1 } from './core';
+import { heatField, settleCamera, CLOCK, disposalLedger } from './v6';
 
 const _hsl = { h: 0, s: 0, l: 0 };
 const _fo = new THREE.Vector3();
 const _fq = new THREE.Quaternion();
 
-const VERT = `
+// v6.0 DOCUMENTED EXPENSIVE SHADER EXCEPTION (C-21 / Part III 3.4 & Part X 10.5):
+// Volumetric dust sprite shader with 1.5..40 px (medium) / 1.5..56 px (high) clamp (M4),
+// 64x64 Heat Field tinting & thermal thinning (R2), directional sun lobe & medium fallback.
+const DUST_VERT = `
+attribute float aSize;
+attribute vec4 aCol;
+varying vec4 vC;
+varying vec3 vWp;
+uniform float uScale;
+uniform float uPointMin;
+uniform float uPointMax;
+void main(){
+  vC = aCol;
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vWp = wp.xyz;
+  vec4 mv = viewMatrix * wp;
+  if (aSize <= 0.0001 || aCol.a <= 0.002) {
+    gl_PointSize = 0.0;
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  float rawPx = aSize * uScale / max(0.5, -mv.z);
+  gl_PointSize = clamp(rawPx, uPointMin, uPointMax);
+  gl_Position = projectionMatrix * mv;
+}`;
+
+const DUST_FRAG = `
+varying vec4 vC;
+varying vec3 vWp;
+uniform sampler2D uHeatTex;
+uniform vec4 uHeatBounds;
+uniform vec3 uSunDir;
+uniform float uTime;
+uniform float uDustQuality; // 0 = medium single-lobe fallback, 1 = high wispy turbulent lobe
+float dHash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float dNoise(vec2 p){
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(dHash(i), dHash(i + vec2(1.0, 0.0)), f.x),
+             mix(dHash(i + vec2(0.0, 1.0)), dHash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+void main(){
+  vec2 p = gl_PointCoord - 0.5;
+  float r = length(p);
+  if (r > 0.5) discard;
+  // Soft rounded puff silhouette (+ turbulent billow on high tier)
+  float puff = smoothstep(0.50, 0.14, r);
+  if (uDustQuality > 0.5) {
+    float n = dNoise(gl_PointCoord * 4.5 + vWp.xz * 0.09 + vec2(uTime * 0.15, -uTime * 0.1));
+    puff *= smoothstep(0.18, 0.85, puff + (n - 0.5) * 0.42);
+  }
+  // Directional fake-sphere hemisphere lighting from sun
+  float nz = sqrt(max(0.0, 0.25 - dot(p, p))) * 2.0;
+  vec3 sn = normalize(vec3(p.x * 2.0, -p.y * 2.0, nz));
+  float wrap = clamp(dot(sn, normalize(vec3(uSunDir.x, max(0.25, uSunDir.y), 0.6))) * 0.5 + 0.5, 0.0, 1.0);
+  vec3 col = vC.rgb * mix(0.68, 1.12, wrap);
+  float alpha = vC.a * puff;
+  // R2: Sample 64x64 Heat Field — glow warm orange near fire, thin alpha where intense heat
+  if (uHeatBounds.z > 1.0) {
+    vec2 huv = (vWp.xz - uHeatBounds.xy) / uHeatBounds.zw;
+    if (huv.x > 0.0 && huv.x < 1.0 && huv.y > 0.0 && huv.y < 1.0) {
+      vec4 hf = texture2D(uHeatTex, huv);
+      float hFade = clamp(1.0 - vWp.y / 55.0, 0.0, 1.0);
+      float hs = hf.a * hFade;
+      col = mix(col, hf.rgb * 1.35 + vec3(0.18, 0.06, 0.01), clamp(hs * 0.72, 0.0, 0.78));
+      alpha *= (1.0 - hs * 0.28);
+    }
+  }
+  gl_FragColor = vec4(col, alpha);
+  if (gl_FragColor.a < 0.004) discard;
+}`;
+
+const GLOW_VERT = `
 attribute float aSize; attribute vec4 aCol; varying vec4 vC; uniform float uScale;
 void main(){ vC=aCol; vec4 mv=modelViewMatrix*vec4(position,1.0);
-  gl_PointSize=min(256.0, aSize*uScale/max(0.1,-mv.z)); gl_Position=projectionMatrix*mv; }`;
-const FRAG = `
+  if (aSize <= 0.0001 || aCol.a <= 0.002) { gl_PointSize = 0.0; gl_Position = vec4(2.0,2.0,2.0,1.0); return; }
+  gl_PointSize=clamp(aSize*uScale/max(0.5,-mv.z), 1.5, 96.0); gl_Position=projectionMatrix*mv; }`;
+const GLOW_FRAG = `
 varying vec4 vC;
 void main(){ vec2 p=gl_PointCoord-0.5; float d=length(p);
-  float a=smoothstep(0.5,0.12,d);
+  float a=smoothstep(0.5,0.08,d);
   gl_FragColor=vec4(vC.rgb, vC.a*a); if(gl_FragColor.a<0.004) discard; }`;
 
 class Particles {
   max: number; points: THREE.Points; pos: Float32Array; col: Float32Array; size: Float32Array;
   vel: Float32Array; life: Float32Array; maxLife: Float32Array; grow: Float32Array; drag: Float32Array; grav: Float32Array;
-  a0: Float32Array; s0: Float32Array; cur = 0; alive = 0;
+  a0: Float32Array; s0: Float32Array; peakSec: Float32Array; cur = 0; alive = 0; isDust: boolean;
   constructor(max: number, additive: boolean, uniforms: any) {
     this.max = max;
+    this.isDust = !additive;
     this.pos = new Float32Array(max * 3); this.col = new Float32Array(max * 4); this.size = new Float32Array(max);
     this.vel = new Float32Array(max * 3); this.life = new Float32Array(max); this.maxLife = new Float32Array(max);
     this.grow = new Float32Array(max); this.drag = new Float32Array(max); this.grav = new Float32Array(max);
-    this.a0 = new Float32Array(max); this.s0 = new Float32Array(max);
-    const g = new THREE.BufferGeometry();
+    this.a0 = new Float32Array(max); this.s0 = new Float32Array(max); this.peakSec = new Float32Array(max);
+    const g = disposalLedger.track(new THREE.BufferGeometry(), additive ? 'fx-glow-geo' : 'fx-dust-geo');
     g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('aCol', new THREE.BufferAttribute(this.col, 4).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('aSize', new THREE.BufferAttribute(this.size, 1).setUsage(THREE.DynamicDrawUsage));
-    const m = new THREE.ShaderMaterial({
-      vertexShader: VERT, fragmentShader: FRAG, uniforms, transparent: true, depthWrite: false,
+    const m = disposalLedger.track(new THREE.ShaderMaterial({
+      vertexShader: additive ? GLOW_VERT : DUST_VERT,
+      fragmentShader: additive ? GLOW_FRAG : DUST_FRAG,
+      uniforms,
+      transparent: true,
+      depthWrite: false,
       blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
-    });
+    }), additive ? 'fx-glow-mat' : 'fx-dust-mat');
     this.points = new THREE.Points(g, m);
     this.points.frustumCulled = false;
     this.points.renderOrder = additive ? 3 : 2;
   }
-  spawn(x, y, z, vx, vy, vz, life, size, r, g, b, a, grow = 0, drag = 0.5, grav = 0) {
+  spawn(x, y, z, vx, vy, vz, life, size, r, g, b, a, grow = 0, drag = 0.5, grav = 0, peakS?: number) {
     const i = this.cur; this.cur = (this.cur + 1) % this.max;
     const i3 = i * 3, i4 = i * 4;
     this.pos[i3] = x; this.pos[i3 + 1] = y; this.pos[i3 + 2] = z;
     this.vel[i3] = vx; this.vel[i3 + 1] = vy; this.vel[i3 + 2] = vz;
     this.life[i] = life; this.maxLife[i] = life; this.s0[i] = size; this.grow[i] = grow; this.drag[i] = drag; this.grav[i] = grav;
-    this.col[i4] = r; this.col[i4 + 1] = g; this.col[i4 + 2] = b; this.a0[i] = a; this.col[i4 + 3] = a;
+    // v6.0 Part I 1.6 B2 & Part X 10.5: dust peaks 300-600 ms after release (not frame 1!)
+    this.peakSec[i] = peakS != null ? peakS : (this.isDust ? Math.min(life * 0.42, 0.30 + (i % 7) * 0.045) : life * 0.10);
+    this.col[i4] = r; this.col[i4 + 1] = g; this.col[i4 + 2] = b; this.a0[i] = a;
+    this.col[i4 + 3] = this.isDust ? a * 0.08 : a;
     this.size[i] = size;
   }
   update(dt: number) {
     if (dt <= 0) return;
     let n = 0;
-    const { pos, vel, life, maxLife, size, s0, grow, drag, grav, col, a0 } = this;
+    const { pos, vel, life, maxLife, size, s0, grow, drag, grav, col, a0, peakSec } = this;
     for (let i = 0; i < this.max; i++) {
       const l = life[i];
       if (l <= 0) { if (size[i] !== 0) { size[i] = 0; col[i * 4 + 3] = 0; } continue; }
@@ -59,10 +141,15 @@ class Particles {
       const k = 1 - Math.min(1, drag[i] * dt), i3 = i * 3;
       vel[i3] *= k; vel[i3 + 1] = vel[i3 + 1] * k + grav[i] * dt; vel[i3 + 2] *= k;
       pos[i3] += vel[i3] * dt; pos[i3 + 1] += vel[i3 + 1] * dt; pos[i3 + 2] += vel[i3 + 2] * dt;
-      if (pos[i3 + 1] < 0.05 && grav[i] !== 0) { pos[i3 + 1] = 0.05; vel[i3 + 1] *= -0.2; }
-      const age = 1 - life[i] / maxLife[i];
+      if (pos[i3 + 1] < 0.05 && grav[i] !== 0) { pos[i3 + 1] = 0.05; vel[i3 + 1] *= -0.15; }
+      const elapsed = maxLife[i] - Math.max(0, life[i]);
+      const age = Math.min(1, elapsed / Math.max(0.01, maxLife[i]));
       size[i] = s0[i] * (1 + grow[i] * age);
-      col[i * 4 + 3] = a0[i] * (age < 0.1 ? age * 10 : 1 - (age - 0.1) / 0.9);
+      const pk = Math.max(0.02, peakSec[i]);
+      const env = elapsed < pk
+        ? (elapsed / pk) * (elapsed / pk * (3 - 2 * (elapsed / pk)))
+        : Math.max(0, 1 - (elapsed - pk) / Math.max(0.05, maxLife[i] - pk));
+      col[i * 4 + 3] = a0[i] * env;
     }
     this.alive = n;
     const g = this.points.geometry;
@@ -82,9 +169,20 @@ export const fx: any = {
   fires: [] as any[],
   aftermath: [] as any[],
   effects: [] as any[],
+  curtains: [] as any[], // B2: delayed outward air-displacement dust curtains (110-180 ms)
+  dustCapScale: 1.0,     // Part IV 4.4 runtime single-item degrade lever
   init(scene: THREE.Scene) {
     fx.scene = scene;
-    fx.uniforms = { uScale: { value: 800 } };
+    fx.uniforms = {
+      uScale: { value: 800 },
+      uPointMin: { value: 1.5 },
+      uPointMax: { value: 40.0 }, // M4: 40 px medium default, 56 px high
+      uHeatTex: { value: heatField.texture },
+      uHeatBounds: { value: heatField.bounds },
+      uSunDir: { value: new THREE.Vector3(0.45, 0.78, 0.42).normalize() },
+      uTime: { value: 0 },
+      uDustQuality: { value: 0.0 }, // 0 = medium fallback, 1 = high
+    };
     // 4,800 pooled GPU particles (3,000 dust/smoke/rain + 1,800 additive fire/sparks)
     fx.dustP = new Particles(3000, false, fx.uniforms);
     fx.glowP = new Particles(1800, true, fx.uniforms);
@@ -140,12 +238,30 @@ export const fx: any = {
     const c = fx.palette(color);
     const drag = 0.9 * wm.dustDragMul;
     const lMul = wm.dustLifeMul;
-    for (let i = 0; i < n; i++) {
+    const windX = (wm.wind || 1.2) * 0.45; // Part X 10.5 Rule 3: downwind drift, never symmetrical
+    const windZ = (wm.wind || 1.2) * 0.22;
+    const capped = Math.max(1, Math.round(n * (fx.dustCapScale ?? 1)));
+    for (let i = 0; i < capped; i++) {
       const a = rnd() * 6.283, s = rnd() * spread;
+      const lf = life * lMul * (0.7 + rnd() * 0.75);
       fx.dustP.spawn(x + (rnd() - 0.5) * size * 0.4, y + rnd() * size * 0.3, z + (rnd() - 0.5) * size * 0.4,
-        Math.cos(a) * s, rnd() * up + 0.3, Math.sin(a) * s, life * lMul * (0.6 + rnd() * 0.8), size * (0.6 + rnd() * 0.8),
-        c.r * (0.85 + rnd() * 0.3), c.g * (0.85 + rnd() * 0.3), c.b * (0.85 + rnd() * 0.3), 0.55, 1.6, drag, wm.dustDragMul > 1.2 ? -2.2 : 0);
+        Math.cos(a) * s + windX * (0.4 + rnd() * 0.6), rnd() * up + 0.3, Math.sin(a) * s + windZ * (0.4 + rnd() * 0.6),
+        lf, size * (0.6 + rnd() * 0.8),
+        c.r * (0.85 + rnd() * 0.3), c.g * (0.85 + rnd() * 0.3), c.b * (0.85 + rnd() * 0.3),
+        0.55, 1.6, drag, wm.dustDragMul > 1.2 ? -2.2 : -0.35, 0.32 + rnd() * 0.26);
     }
+  },
+  // v6.0 Part I 1.6 B2 & B3: Delayed outward air-displacement dust curtain (110-180 ms) + ground surface answer
+  dustCurtain(x: number, y: number, z: number, color: number, radius = 6, massKg = 10000) {
+    if (fx.curtains.length >= 24) fx.curtains.shift();
+    fx.curtains.push({
+      x, y: Math.max(0.25, y), z, color, radius: clamp(radius, 3, 28),
+      massKg, delay: 0.11 + rnd() * 0.07, // 110..180 ms after impact
+    });
+  },
+  surfaceAnswer(x: number, z: number, radius = 5) {
+    fx.decal(x, z, clamp(radius * 0.9, 2.2, 22));
+    fx.ring(x, 0.22, z, clamp(radius * 1.4, 3, 28), 0xc9c3b8, 0.45, 0.22);
   },
   smoke(x, y, z, n = 3, size = 3, rise = 5, life = 4, dark = 0.25) {
     n = Math.ceil(n * fx.q()); if (n < 1) return;
@@ -214,11 +330,19 @@ export const fx: any = {
     fx.rumble = Math.min(1, Math.max(fx.rumble, amount * rm));
   },
   shake(amount: number) { fx.shakeExplosion(amount); },
-  shakeAt(x, y, z, power, mass = 1) {
+  shakeAt(x, y, z, power, mass = 1, massKg?: number) {
     const f = G.focus; if (!f) return;
     const d = Math.hypot(x - f.x, y - f.y, z - f.z);
     const a = clamp(power / 600, 0, 1.2) * Math.min(1, 260 / (d + 40)) * mass;
     fx.shakeExplosion(a);
+    // R3: Queue mass-driven settle camera spring (80-140 ms latency, sqrt(mass), zeta = 0.85)
+    const kg = massKg != null ? massKg : Math.max(0, power * 45 * mass);
+    if (kg >= 400) settleCamera.impact(kg, d, x - f.x, z - f.z);
+  },
+  settleImpact(x: number, y: number, z: number, massKg: number) {
+    const f = G.focus;
+    const d = f ? Math.hypot(x - f.x, y - f.y, z - f.z) : 40;
+    settleCamera.impact(massKg, d, f ? x - f.x : 0, f ? z - f.z : 0);
   },
   rumbleAdd(v: number) { fx.shakeRumble(v); },
   addAftermath(x: number, z: number, r = 8) {
@@ -303,7 +427,9 @@ export const fx: any = {
   clearFires() { fx.fires.length = 0; },
   add(effect: any) { fx.effects.push(effect); },
   reset() {
-    fx.fires.length = 0; fx.aftermath.length = 0; fx.effects.length = 0; fx.trauma = 0; fx.recoil = 0; fx.rumble = 0; fx.lightI = 0;
+    fx.fires.length = 0; fx.aftermath.length = 0; fx.effects.length = 0; fx.curtains.length = 0;
+    fx.trauma = 0; fx.recoil = 0; fx.rumble = 0; fx.lightI = 0;
+    settleCamera.reset();
     fx.dustP.clear(); fx.glowP.clear();
     fx.rings.forEach((r) => (r.visible = false)); fx.domes.forEach((r) => (r.visible = false));
     fx.bolts.forEach((b) => { b.visible = false; b.userData.life = 0; });
@@ -311,8 +437,38 @@ export const fx: any = {
   },
   update(dt: number, camera: THREE.PerspectiveCamera, height: number) {
     fx.uniforms.uScale.value = (height * 0.5) / Math.tan((camera.fov * Math.PI) / 360);
+    fx.uniforms.uTime.value = CLOCK.now;
     if (dt <= 0) return;
     fx.t += dt;
+    // B2: Release delayed air-displacement dust curtains (110-180 ms after heavy impact)
+    for (let i = fx.curtains.length - 1; i >= 0; i--) {
+      const ct = fx.curtains[i];
+      ct.delay -= dt;
+      if (ct.delay <= 0) {
+        fx.curtains.splice(i, 1);
+        const wm = G.weatherMods || { wind: 0, dustDragMul: 1, dustLifeMul: 1 };
+        const windX = (wm.wind || 1.5) * 0.6;
+        const windZ = (wm.wind || 1.5) * 0.3;
+        const count = Math.max(4, Math.min(20, Math.round((6 + Math.sqrt(ct.massKg / 1000) * 1.4) * fx.q() * (fx.dustCapScale ?? 1))));
+        const c = fx.palette(ct.color);
+        for (let k = 0; k < count; k++) {
+          const ang = (k / count) * 6.283 + (rnd() - 0.5) * 0.35;
+          const out = (3.5 + rnd() * 4.5) * clamp(ct.radius / 6, 0.7, 2.2);
+          // Asymmetric downwind push: never a perfect radial donut
+          const vx = Math.cos(ang) * out + windX * (0.6 + rnd() * 0.7);
+          const vz = Math.sin(ang) * out + windZ * (0.6 + rnd() * 0.7);
+          const life = (2.8 + rnd() * 2.2) * wm.dustLifeMul;
+          fx.dustP.spawn(
+            ct.x + Math.cos(ang) * ct.radius * 0.4, ct.y + rnd() * 0.8, ct.z + Math.sin(ang) * ct.radius * 0.4,
+            vx, 0.8 + rnd() * 2.1, vz,
+            life, 2.4 + rnd() * 2.8,
+            c.r * (0.86 + rnd() * 0.24), c.g * (0.86 + rnd() * 0.24), c.b * (0.86 + rnd() * 0.24),
+            0.62, 2.2, 1.15 * wm.dustDragMul, -0.55,
+            0.35 + rnd() * 0.25, // peak opacity at 350-600 ms
+          );
+        }
+      }
+    }
     fx.dustP.update(dt); fx.glowP.update(dt);
     // light
     fx.lightI *= Math.exp(-dt * 5);

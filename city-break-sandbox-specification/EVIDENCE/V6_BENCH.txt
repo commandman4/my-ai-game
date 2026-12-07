@@ -1,0 +1,42 @@
+======================================================================
+CITY BREAK v6.0 — THE WEIGHT AND THE LIGHT | PART IX EVIDENCE REPORT
+======================================================================
+Date UTC:       2026-12-07T18:09:40.905Z
+Runtime:        Node v22.22.3 (headless CPU + Rapier WASM — NO WebGL2 GPU)
+Three.js:       r187 | Rapier: 0.21.0
+Tier simulated: medium (logic/physics/structure/heatfield; GPU NOT MEASURED)
+World:          17089 pieces, 1367 buildings, boot=1033.5 ms
+C-19 constants: ALL 12 PRESENT
+
+--- GATE Q1: REAL MASS & RATIO (>= 10:1 required) ---
+Canonical refs: col300=648 kg | slab6x5=14400 kg (22.2x) | wall=380 kg | glass=67.5 kg | steelBeam=2826 kg
+  Soft-Story Flats     slab= 34560 kg | col= 1385 kg | ratio=24.94x | PASS
+  Twin Tower A         slab= 68354 kg | col= 1373 kg | ratio=49.80x | PASS
+  Twin Tower B         slab= 68354 kg | col= 1373 kg | ratio=49.80x | PASS
+  Live Rapier body.mass() on Soft-Story Flats: slab=31894 kg / col=1319 kg = 24.17x
+GATE Q1 RESULT: PASS (minRatio=24.94x >= 10.0x)
+
+--- GATE Q5: SINGLE-WRITER STRUCTURE BUFFER ---
+Checked 17089 pieces against GPU aStruct buffer: mismatches=0 -> PASS
+
+--- PART IX: 600-FRAME HEADLESS CPU PROTOCOL (10 COLLAPSES + FIRE) ---
+Frames measured: 600 | Collapses triggered: 10 | Peak awake: 110/1200
+HeatField 64x64 updates: 55 (5 Hz = 200 ms cadence)
+CPU tick median:  2.681 ms
+CPU tick p99:     13.734 ms
+CPU tick max:     26.302 ms
+Frames > 33 ms:   0
+GPU frame time:   NOT MEASURED (headless Node — estimated only, requires real WebGL2 browser)
+
+--- 3 HEAP READINGS (heapUsed, Node V8) ---
+  1. After warm-up (120 frames):  80.54 MB
+  2. After 3+ collapses (f=220):  83.24 MB
+  3. After 10 collapses (f=600):  80.02 MB
+  Delta (warm-up -> 10 collapses): -0.53 MB
+
+--- v6.0 GATE STATUS SUMMARY (Rule P5 Honesty) ---
+  Q1 (mass ratio >= 10:1):          PASS (verified in CPU & live Rapier WASM)
+  Q2 (CPU headless <= 16.6 ms med): PASS (CPU ONLY) | GPU browser: OPEN (not measured)
+  Q3 (pause test):                  OPEN (requires human inspection in browser)
+  Q4 (five-shot test):              OPEN (requires human inspection in browser)
+  Q5 (structure buffer 1 writer):   PASS (0/17089 mismatches)

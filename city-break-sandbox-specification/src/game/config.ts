@@ -42,15 +42,15 @@ export const WORLD = {
   },
 };
 
-// Material table: behaviour, not just colour.
+// Material table: real v6.0 densities (kg/m^3 -> density in t/m^3) & per-material response.
 export const MATERIALS: Record<string, any> = {
-  glass:    { tough: 26,  density: 0.8, L: 2, chunk: 3.0, dust: 0xbfe6f2, dustB: 0xb8e0ff, color: 0x6fa9c8, rate: 22000, snd: 'shatter', rigid: false, restitution: 0.15 },
-  concrete: { tough: 85,  density: 2.4, L: 2, chunk: 5.2, dust: 0xb9b4aa, dustB: 0xd8d2c4, color: 0xa9a59b, rate: 9000,  snd: 'rumble',  rigid: false, restitution: 0.05 },
-  brick:    { tough: 45,  density: 1.8, L: 3, chunk: 3.4, dust: 0xc7835c, dustB: 0xe0a07a, color: 0xb5603f, rate: 6000,  snd: 'crumble', rigid: false, restitution: 0.08 },
-  steel:    { tough: 150, density: 3.5, L: 6, chunk: 4.0, dust: 0x8c95a3, dustB: 0xb4bcc8, color: 0x6a7380, rate: 12000, snd: 'clang',   rigid: true,  restitution: 0.1 },
-  wood:     { tough: 8,   density: 0.7, L: 2, chunk: 2.0, dust: 0x9b7a4c, dustB: 0x6f8f3a, color: 0x7b5a35, rate: 800,   snd: 'crumble', rigid: false, restitution: 0.2 },
-  leaf:     { tough: 6,   density: 0.25, L: 1, chunk: 2.0, dust: 0x4f8f3a, dustB: 0x7ab648, color: 0x3f8a3c, rate: 500, snd: 'crumble', rigid: false, restitution: 0.2 },
-  tank:     { tough: 45,  density: 0.5, L: 2, chunk: 4.0, dust: 0xd8d8d8, dustB: 0xffffff, color: 0xcfd3d6, rate: 14000, snd: 'clang', rigid: false, restitution: 0.3 },
+  glass:    { tough: 26,  density: 2.50, densityKg: 2500, L: 2, chunk: 3.0, dust: 0xbfe6f2, dustB: 0xb8e0ff, color: 0x6fa9c8, rate: 22000, snd: 'shatter', rigid: false, restitution: 0.35, friction: 0.20, linearDamping: 0.04, angularDamping: 0.25, acousticTailS: 0.20 },
+  concrete: { tough: 85,  density: 2.40, densityKg: 2400, L: 2, chunk: 5.2, dust: 0xb9b4aa, dustB: 0xd8d2c4, color: 0xa9a59b, rate: 9000,  snd: 'rumble',  rigid: false, restitution: 0.08, friction: 0.75, linearDamping: 0.12, angularDamping: 0.52, acousticTailS: 0.40 },
+  brick:    { tough: 45,  density: 1.90, densityKg: 1900, L: 3, chunk: 3.4, dust: 0xc7835c, dustB: 0xe0a07a, color: 0xb5603f, rate: 6000,  snd: 'crumble', rigid: false, restitution: 0.10, friction: 0.70, linearDamping: 0.15, angularDamping: 0.56, acousticTailS: 0.30 },
+  steel:    { tough: 150, density: 7.85, densityKg: 7850, L: 6, chunk: 4.0, dust: 0x8c95a3, dustB: 0xb4bcc8, color: 0x6a7380, rate: 12000, snd: 'clang',   rigid: true,  restitution: 0.25, friction: 0.45, linearDamping: 0.06, angularDamping: 0.36, acousticTailS: 1.80 },
+  wood:     { tough: 8,   density: 0.60, densityKg: 600,  L: 2, chunk: 2.0, dust: 0x9b7a4c, dustB: 0x6f8f3a, color: 0x7b5a35, rate: 800,   snd: 'crumble', rigid: false, restitution: 0.20, friction: 0.55, linearDamping: 0.10, angularDamping: 0.45, acousticTailS: 0.35 },
+  leaf:     { tough: 6,   density: 0.25, densityKg: 250,  L: 1, chunk: 2.0, dust: 0x4f8f3a, dustB: 0x7ab648, color: 0x3f8a3c, rate: 500,   snd: 'crumble', rigid: false, restitution: 0.12, friction: 0.65, linearDamping: 0.28, angularDamping: 0.70, acousticTailS: 0.15 },
+  tank:     { tough: 45,  density: 1.20, densityKg: 1200, L: 2, chunk: 4.0, dust: 0xd8d8d8, dustB: 0xffffff, color: 0xcfd3d6, rate: 14000, snd: 'clang',   rigid: false, restitution: 0.20, friction: 0.48, linearDamping: 0.08, angularDamping: 0.40, acousticTailS: 1.40 },
 };
 
 // Exact non-overlapping partition of [-900, 900] x [-900, 900] (8 districts, 3.24 km²)
@@ -67,13 +67,13 @@ export const DISTRICTS = [
 
 export const DISTRICT_BY_ID: Record<string, any> = Object.fromEntries(DISTRICTS.map((d) => [d.id, d]));
 
-export type TimeOfDay = 'dawn' | 'noon' | 'dusk';
+export type TimeOfDay = 'overcast' | 'dawn' | 'noon' | 'dusk' | 'night';
 export type WeatherMode = 'clear' | 'rain' | 'storm';
 
 export const DEFAULT_SETTINGS = {
   volume: 0.7, shake: 1, particles: 1, shadows: true, bloom: true, quality: 'auto',
   feed: true, reducedMotion: false, cbSafe: false, feedSize: 13, vignette: true,
-  tod: 'noon' as TimeOfDay,
+  tod: 'overcast' as TimeOfDay,
   weather: 'clear' as WeatherMode,
   responders: true,
   combat: false,

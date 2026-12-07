@@ -12,8 +12,8 @@ import { ui, persist, savePersist, wipe } from './store';
 import { fx } from './fx';
 import { audio } from './audio';
 import { buildCity, city } from './city';
-import { W, updatePieces, resetPieces, streamBuildings, setCutaway, setGhostPieces } from './pieces';
-import { initDestruct, updateDestruct, updateThermal, resetDestruct, getThermalStats } from './destruct';
+import { W, updatePieces, resetPieces, streamBuildings, setCutaway, setGhostPieces, syncStructureBuffer } from './pieces';
+import { initDestruct, updateDestruct, updateThermal, resetDestruct, getThermalStats, getThermalEmitters } from './destruct';
 import {
   STRUCT_CFG, ERRORS, installErrorRing, onErrorRing, guardedTick, resetGuardedSystems,
   updateHesitation, resetHesitation, predictRemoval, structureSummary,
@@ -26,21 +26,54 @@ import { peds } from './peds';
 import { GodCamera } from './camera';
 import { feed, wireFeed } from './feed';
 import { flushStats, addStat, resetSession, unlock, session } from './stats';
-import { atmosphere } from './atmosphere';
+import { atmosphere, resolveLightingPreset } from './atmosphere';
 import { director } from './ai';
 import { challenges, CHALLENGES } from './challenges';
 import { runGeometryAudit, highlightAuditOffenders, clearAuditMarkers, printAuditReport } from './audit';
+import {
+  CLOCK, SOLVER_V6, SHADOW_BUDGET, POST_CHAIN_ORDER, DEBUG_VIEWS,
+  snapToShadowTexel, verifyEngineConstants, formatBootBanner, evaluateMassGateQ1,
+  heatField, settleCamera, disposalLedger, FrameStatsRing,
+} from './v6';
 
 const _ray = new THREE.Raycaster();
 const _zero = new THREE.Vector3();
-const PostShader = {
-  uniforms: { tDiffuse: { value: null }, uThermal: { value: 0 }, uVig: { value: 1 }, uTime: { value: 0 }, uGrain: { value: 0.035 } },
+
+// v6.0 Part II 2.5 & Part III 3.8: Single-pass 5-parameter Grade shader + anti-banding dither (Defect #12)
+// Pass order contract (C-22): RenderPass -> UnrealBloomPass -> GradePass -> OutputPass (STRICTLY LAST)
+const GradeShader = {
+  uniforms: {
+    tDiffuse:    { value: null },
+    uExposure:   { value: 1.0 },
+    uContrast:   { value: 1.05 },
+    uSaturation: { value: 0.90 },
+    uVig:        { value: 1.0 },
+    uGrain:      { value: 0.025 },
+    uShimmer:    { value: 0.0 }, // High-tier subtle thermal air shimmer driven by HeatField maxStrength
+    uThermal:    { value: 0.0 },
+    uTime:       { value: 0.0 },
+  },
   vertexShader: 'varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
   fragmentShader: `
-    uniform sampler2D tDiffuse; uniform float uThermal; uniform float uVig; uniform float uTime; uniform float uGrain; varying vec2 vUv;
+    uniform sampler2D tDiffuse;
+    uniform float uExposure;
+    uniform float uContrast;
+    uniform float uSaturation;
+    uniform float uVig;
+    uniform float uGrain;
+    uniform float uShimmer;
+    uniform float uTime;
+    uniform float uThermal;
+    varying vec2 vUv;
     float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233)))*43758.5453); }
     void main(){
-      vec4 c = texture2D(tDiffuse, vUv);
+      vec2 uv = vUv;
+      // Subtle vertical heat refraction above ground on high tier when fires burn nearby
+      if (uShimmer > 0.001) {
+        float band = smoothstep(0.0, 0.35, uv.y) * (1.0 - smoothstep(0.45, 0.9, uv.y));
+        uv.x += sin(uv.y * 52.0 - uTime * 7.5) * uShimmer * band * 0.0014;
+      }
+      vec4 c = texture2D(tDiffuse, clamp(uv, 0.001, 0.999));
       if (uThermal > 0.001) {
         float l = dot(c.rgb, vec3(0.299,0.587,0.114));
         l = clamp(pow(l, 0.6) * 0.9 + max(0.0, max(c.r - c.b, 0.0)) * 0.9, 0.0, 1.5);
@@ -50,11 +83,22 @@ const PostShader = {
         t = mix(t, vec3(1.0,0.9,0.25), smoothstep(0.6,0.9,l));
         t = mix(t, vec3(1.0), smoothstep(0.9,1.4,l));
         c.rgb = mix(c.rgb, t, uThermal);
+      } else {
+        // 5-parameter filmic grade: exposure, contrast around mid-grey, saturation, vignette, grain
+        c.rgb *= uExposure;
+        c.rgb = max(vec3(0.0), (c.rgb - 0.18) * uContrast + 0.18);
+        float lum = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+        c.rgb = mix(vec3(lum), c.rgb, uSaturation);
       }
-      vec2 q = vUv - 0.5; float v = 1.0 - dot(q,q) * 0.9 * uVig;
-      c.rgb *= v;
-      c.rgb += (h(vUv * 800.0 + uTime) - 0.5) * uGrain * uVig;
-      gl_FragColor = c;
+      vec2 q = vUv - 0.5;
+      float v = 1.0 - dot(q, q) * 0.65 * uVig;
+      c.rgb *= clamp(v, 0.35, 1.0);
+      // Dust-scaled subtle film grain + 8-bit anti-banding triangular dither (Defect #12)
+      float n1 = h(gl_FragCoord.xy + uTime * 17.3);
+      float n2 = h(gl_FragCoord.xy * 1.13 - uTime * 13.7);
+      float tri = n1 - n2;
+      c.rgb += tri * (uGrain * uVig * 0.55 + (1.0 / 255.0));
+      gl_FragColor = vec4(max(vec3(0.0), c.rgb), c.a);
     }`,
 };
 
@@ -63,8 +107,14 @@ export const game: any = {
   pick: null as any, ndc: new THREE.Vector2(), mx: 0, my: 0, hasPointer: false,
   pointers: new Map(), down: null as any, pinch: null as any, laserActive: false, ac: null as AbortController | null,
   rt: null as THREE.WebGLRenderTarget | null, _prevShadows: undefined as boolean | undefined,
-  perfAcc: 0, frames: [] as number[], tierIdx: 0, tierChanges: [] as number[], lowT: 0, highT: 0, started: false, lastClick: 0,
-  physMs: 0, statsT: 0, audioT: 0, thermalV: 0, sunElev: 0.82, sunGoal: 0.82, reticle: null as THREE.Mesh,
+  perfAcc: 0, frames: [] as number[], ring600: new FrameStatsRing(600),
+  tierIdx: 1, // Default to Medium tier (1024px shadow, 40px dust clamp, 2-mip bloom) per v6.0 Part II/IV
+  degradeStep: 0, // Part IV 4.4 single-item degrade: 0=none, 1=dust cap, 2=shadow radius, 3=bloom off, 4=tier down
+  shadowFrozen: false, shadowRadiusScale: 1.0,
+  postChainOrder: [...POST_CHAIN_ORDER],
+  bootCheck: null as any, q1Report: null as any,
+  tierChanges: [] as number[], lowT: 0, highT: 0, started: false, lastClick: 0,
+  physMs: 0, statsT: 0, audioT: 0, envCheckT: 0, thermalV: 0, sunElev: 0.62, sunGoal: 0.62, reticle: null as THREE.Mesh,
   timeScaleGoal: 1,
 
   async init(canvas: HTMLCanvasElement) {
@@ -99,10 +149,14 @@ export const game: any = {
       const scene = new THREE.Scene(); G.scene = scene;
       const camera = new THREE.PerspectiveCamera(50, 1, CAMERA.near, CAMERA.far); G.camera = camera;
       game.cam = new GodCamera(camera);
-      const sun = new THREE.DirectionalLight(0xfff3e0, 3.2); sun.castShadow = true;
-      sun.shadow.mapSize.set(2048, 2048); sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.5; sun.shadow.radius = 2.5;
+      const sun = new THREE.DirectionalLight(0xe8edf2, 1.75); sun.castShadow = true;
+      // C-18: Start at Medium shadow budget (1024x1024); upgraded to 2048x2048 on High tier
+      sun.shadow.mapSize.set(SHADOW_BUDGET.medium.size, SHADOW_BUDGET.medium.size);
+      sun.shadow.bias = SHADOW_BUDGET.medium.bias;
+      sun.shadow.normalBias = SHADOW_BUDGET.medium.normalBias;
+      sun.shadow.radius = 2.0;
       scene.add(sun, sun.target); game.sun = sun;
-      game.hemi = new THREE.HemisphereLight(0xc8e0ff, 0x6a6357, 1.05); scene.add(game.hemi);
+      game.hemi = new THREE.HemisphereLight(0xb8c6d4, 0x5f615d, 1.28); scene.add(game.hemi);
       atmosphere.init(scene, renderer);
       fx.init(scene);
       fx.hooks.crater = city.crater;
@@ -112,37 +166,53 @@ export const game: any = {
       vehicles.initTraffic(); peds.init(scene); director.init();
       wireFeed((x, z) => city.districtAt(x, z).name);
       // reticle
-      const rg = new THREE.RingGeometry(0.97, 1, 64); rg.rotateX(-Math.PI / 2);
-      game.reticle = new THREE.Mesh(rg, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.55, depthTest: false }));
+      const rg = disposalLedger.track(new THREE.RingGeometry(0.97, 1, 64), 'reticle-geo'); rg.rotateX(-Math.PI / 2);
+      const rm = disposalLedger.track(new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.55, depthTest: false }), 'reticle-mat');
+      game.reticle = new THREE.Mesh(rg, rm);
       game.reticle.renderOrder = 10; game.reticle.visible = false; game.reticle.userData.allowFlat = true; scene.add(game.reticle);
-      // post chain: probe HalfFloat + MSAA support with safe fallback
+      // C-22 post chain (4 passes): RenderPass -> UnrealBloomPass -> GradePass -> OutputPass (STRICTLY LAST)
       const gl = renderer.getContext();
       const isWebGL2 = renderer.capabilities.isWebGL2;
       const samples = isWebGL2 ? Math.min(4, renderer.capabilities.maxSamples || 0) : 0;
       const canHalfFloat = isWebGL2 && (!!gl.getExtension('EXT_color_buffer_float') || !!gl.getExtension('EXT_color_buffer_half_float'));
       let rt: THREE.WebGLRenderTarget;
+      let aaPath = samples > 0 ? `MSAA-${samples}x` : 'none';
       try {
         rt = new THREE.WebGLRenderTarget(4, 4, { type: canHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType, samples });
       } catch {
+        aaPath = 'fallback-u8-no-msaa';
         rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.UnsignedByteType, samples: 0 });
       }
-      game.rt = rt;
+      game.rt = disposalLedger.track(rt, 'composer-main-rt');
       const composer = new EffectComposer(renderer, rt);
+      // Pass 1: Scene render
       composer.addPass(new RenderPass(scene, camera));
-      game.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.32, 0.55, 0.92);
+      // Pass 2: 2-mip bloom (threshold 0.92 so only stage 3-4 fire & bright sky bloom)
+      game.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.28, 0.45, 0.92);
       composer.addPass(game.bloom);
-      game.post = new ShaderPass(PostShader); composer.addPass(game.post);
+      // Pass 3: Single-pass 5-param Grade + anti-banding dither (+ optional thermal mode)
+      game.post = new ShaderPass(GradeShader);
+      composer.addPass(game.post);
+      // Pass 4: OutputPass — STRICTLY LAST (C-22: converts linear -> tone-mapped sRGB once)
       composer.addPass(new OutputPass());
+      game.postChainOrder = ['RenderPass', 'UnrealBloomPass', 'GradePass', 'OutputPass'];
       game.composer = composer;
       game.applySettings();
       game.resize();
       window.addEventListener('resize', game.resize, sig);
       game.bindInput(canvas, ac.signal);
+      // C-20: Single canonical timer driving CLOCK (zero deprecated THREE.Clock)
+      CLOCK.reset();
       G.timer = new THREE.Timer(); G.timer.connect(document);
       renderer.setAnimationLoop(game.frame);
       ui.set({ ready: true });
       window.__citybreak = game;
-      console.info('[citybreak] pieces', W.pieces.length, 'buildings', W.buildings.length);
+      // C-19: Boot-time version banner, engine constant existence check, and Gate Q1 mass verification
+      const rVer = typeof phys.R?.version === 'function' ? phys.R.version() : 'unknown';
+      game.bootCheck = verifyEngineConstants(rVer, aaPath);
+      game.q1Report = evaluateMassGateQ1(W.buildings.filter((b: any) => b.contractTag));
+      console.info(formatBootBanner(game.bootCheck, game.q1Report));
+      console.info('[citybreak] pieces', W.pieces.length, 'buildings', W.buildings.length, 'postChain', game.postChainOrder.join(' -> '));
     } catch (err: any) {
       const msg = err?.message || String(err) || 'Could not initialize WebGL / physics.';
       ui.set({ bootError: msg, ready: false });
@@ -163,9 +233,11 @@ export const game: any = {
       if (G.scene) clearAuditMarkers(G.scene);
       atmosphere.dispose();
     } catch { /* ignore during teardown */ }
-    if (game.reticle) { game.reticle.geometry?.dispose(); game.reticle.material?.dispose(); game.reticle = null; }
+    if (game.reticle) { disposalLedger.release(game.reticle.geometry); disposalLedger.release(game.reticle.material); game.reticle = null; }
     if (game.composer && game.composer.dispose) { game.composer.dispose(); game.composer = null; }
-    if (game.rt) { game.rt.dispose(); game.rt = null; }
+    if (game.rt) { disposalLedger.release(game.rt); game.rt = null; }
+    // C-24: Release every remaining tracked dynamic geometry / material / RT
+    disposalLedger.disposeAll();
     if (G.renderer) { G.renderer.dispose(); G.renderer = null; }
     if (typeof window !== 'undefined' && window.__citybreak === game) delete window.__citybreak;
   },
@@ -185,7 +257,18 @@ export const game: any = {
     audio.setVolume(s.volume);
     if (s.quality !== 'auto') { game.tierIdx = { high: 0, med: 1, low: 2, min: 3 }[s.quality] ?? 0; }
     const tier = QUALITY_TIERS[game.tierIdx];
+    const sb = tier.name === 'high' ? SHADOW_BUDGET.high
+      : tier.name === 'med' ? SHADOW_BUDGET.medium
+      : tier.name === 'low' ? SHADOW_BUDGET.low : SHADOW_BUDGET.min;
     G.quality = tier.particles; G.budget = tier.debris;
+    // M4 dust point clamp + high/medium dust shader fallback
+    if (fx.uniforms) {
+      fx.uniforms.uPointMin.value = sb.dustMinPx;
+      fx.uniforms.uPointMax.value = sb.dustMaxPx;
+      fx.uniforms.uDustQuality.value = tier.name === 'high' ? 1.0 : 0.0;
+    }
+    fx.dustCapScale = game.degradeStep >= 1 ? 0.62 : 1.0;
+    game.shadowRadiusScale = game.degradeStep >= 2 ? 0.72 : 1.0;
     if (G.renderer) {
       G.renderer.shadowMap.enabled = s.shadows;
       if (game._prevShadows !== undefined && game._prevShadows !== s.shadows && G.scene) {
@@ -199,10 +282,32 @@ export const game: any = {
       }
       game._prevShadows = s.shadows;
     }
-    if (game.sun) game.sun.castShadow = s.shadows;
-    if (game.bloom) game.bloom.enabled = s.bloom && tier.bloom;
-    if (game.post) game.post.uniforms.uVig.value = s.vignette ? 1 : 0;
-    if (G.scene) atmosphere.apply(s.tod || 'noon', s.weather || 'clear', G.scene, game.sun, game.hemi, G.renderer, game.bloom);
+    if (game.sun) {
+      game.sun.castShadow = s.shadows;
+      if (game.sun.shadow.mapSize.x !== sb.size) {
+        game.sun.shadow.mapSize.set(sb.size, sb.size);
+        if (game.sun.shadow.map) { game.sun.shadow.map.dispose(); game.sun.shadow.map = null; }
+      }
+      game.sun.shadow.bias = sb.bias;
+      game.sun.shadow.normalBias = sb.normalBias;
+    }
+    if (game.bloom) {
+      game.bloom.enabled = s.bloom && tier.bloom && game.degradeStep < 3;
+      // Part II 2.5: Restrict bloom mip factors to 2 mips on medium / 3 on high
+      const bf = game.bloom.compositeMaterial?.uniforms?.bloomFactors?.value;
+      if (Array.isArray(bf)) {
+        for (let i = 0; i < bf.length; i++) bf[i] = i < sb.nMips ? [1.0, 0.75, 0.5, 0.3, 0.15][i] : 0.0;
+      }
+    }
+    const preset = resolveLightingPreset(s.tod || 'overcast');
+    if (game.post) {
+      game.post.uniforms.uVig.value = s.vignette ? 1 : 0;
+      game.post.uniforms.uExposure.value = preset.exposure ?? 1.0;
+      game.post.uniforms.uContrast.value = preset.contrast ?? 1.05;
+      game.post.uniforms.uSaturation.value = preset.saturation ?? 0.90;
+    }
+    if (G.scene) atmosphere.apply(s.tod || 'overcast', s.weather || 'clear', G.scene, game.sun, game.hemi, G.renderer, game.bloom);
+    if (fx.uniforms?.uSunDir) fx.uniforms.uSunDir.value.copy(atmosphere.sunDir);
     game.resize();
     document.documentElement.style.setProperty('--feed-size', s.feedSize + 'px');
   },
@@ -210,9 +315,16 @@ export const game: any = {
     Object.assign(persist.settings, p); ui.set({ settings: { ...persist.settings } }); savePersist(true); game.applySettings();
   },
   cycleTod() {
-    const order = ['dawn', 'noon', 'dusk'];
-    const cur = ui.get().settings.tod || 'noon';
+    // v6.0 Part X 10.3: 4 lighting setups (overcast 09:00 default -> hard sun 14:00 -> low sun 18:30 -> night fire-lit)
+    const order = ['overcast', 'noon', 'dusk', 'night'];
+    const cur = ui.get().settings.tod || 'overcast';
     game.setSettings({ tod: order[(order.indexOf(cur) + 1) % order.length] });
+  },
+  setDebugView(id: number) {
+    const next = ui.get().debugView === id ? 0 : id;
+    W.uniforms.uDebugView.value = next;
+    if (next > 0) syncStructureBuffer(true);
+    ui.set({ debugView: next });
   },
   cycleWeather() {
     const order = ['clear', 'rain', 'storm'];
@@ -284,7 +396,7 @@ export const game: any = {
     pvt.exit(false, false); pvt.reset();
     director.reset();
     vehicles.clearAll(); weapons.reset(); disasters.reset();
-    resetPieces(); resetDestruct(); resetHesitation(); resetGuardedSystems(); fx.reset(); city.resetGround();
+    resetPieces(); resetDestruct(); resetHesitation(); resetGuardedSystems(); heatField.reset(); settleCamera.reset(); fx.reset(); city.resetGround(); game.shadowFrozen = false; game._shadowInitialized = false;
     game._lastHoverPiece = null; game._lastHoverStanding = -1; game._predMode = 'NONE'; game._predCount = 0;
     if (G.scene && ui.get().auditOn) clearAuditMarkers(G.scene);
     vehicles.initTraffic(); peds.reset(); feed.clear();
@@ -428,19 +540,26 @@ export const game: any = {
       }
       if (scr !== 'none') return;
       if (k === 'Space' && tag === 'BUTTON') return;
-      if (['Space', 'ArrowUp', 'ArrowDown', 'Tab', 'F1', 'F2', 'F3', 'F4', 'Backspace'].includes(k)) e.preventDefault();
+      if (['Space', 'ArrowUp', 'ArrowDown', 'Tab', 'F1', 'F2', 'F3', 'F4', 'F6', 'F7', 'F8', 'F9', 'Backspace'].includes(k)) e.preventDefault();
+      if (k === 'F5' && !e.ctrlKey && !e.metaKey) e.preventDefault();
       I.keys.add(k);
       if (e.repeat) return;
       if (k === 'Tab') { setCutaway(true); ui.set({ cutaway: true }); game._lastHoverPiece = undefined; return; }
-      if (k === 'F1') { ui.set({ showPerf: !ui.get().showPerf }); return; }
+      if (k === 'F1') { if (e.shiftKey) ui.set({ showDebug: !ui.get().showDebug }); else ui.set({ showPerf: !ui.get().showPerf }); return; }
       if (k === 'F2') { ui.set({ showStruct: !ui.get().showStruct }); return; }
+      // v6.0 Part III 3.10: Six instant shader debug views (F3-F8) reading single-writer Structure Buffer
+      if (k === 'F3') { if (e.shiftKey) game.toggleRefCube(); else game.setDebugView(1); return; }
+      if (k === 'F4') { if (e.shiftKey) game.toggleAudit(); else game.setDebugView(2); return; }
+      if (k === 'F5' && !e.ctrlKey && !e.metaKey) { game.setDebugView(3); return; }
+      if (k === 'F6') { game.setDebugView(4); return; }
+      if (k === 'F7') { game.setDebugView(5); return; }
+      if (k === 'F8') { game.setDebugView(6); return; }
+      if (k === 'F9') { ui.set({ showDebug: !ui.get().showDebug }); return; }
       if (pvt.v && pvt.key(k)) return;
       if (k === 'KeyG') { game.detonate(); return; }
       if (k === 'KeyZ') { game.toggleSlow(); return; }
       if (k === 'KeyV') { game.cycleTod(); return; }
       if (k === 'KeyU') { game.cycleWeather(); return; }
-      if (k === 'F3') { if (e.shiftKey) game.toggleRefCube(); else ui.set({ showDebug: !ui.get().showDebug }); return; }
-      if (k === 'F4') { game.toggleAudit(); return; }
       if (k === 'Backspace') { game.reset(); return; }
       if (pvt.v) return;
       if (k === 'Space') { if (game.pick) game.cam.focus(game.pick.point); }
@@ -481,11 +600,12 @@ export const game: any = {
     game.timeScaleGoal = scr === 'none' || scr === 'title' ? (ui.get().slowmo ? 0.15 : 1) : 0;
     G.timeScale += (game.timeScaleGoal - G.timeScale) * (1 - Math.exp(-rawDt / 0.07));
     if (Math.abs(G.timeScale - game.timeScaleGoal) < 0.003) G.timeScale = game.timeScaleGoal;
-    // Non-nesting 200 ms hesitation clock (runs strictly on rawDt, V6 6.7)
+    // Non-nesting mass-driven hesitation clock (runs strictly on rawDt, V6 6.7 / v6.0 Part I 1.8)
     const hesScale = scr === 'none' ? updateHesitation(rawDt) : 1.0;
     const effScale = G.timeScale * hesScale;
-    const dt = rawDt * effScale;
-    G.dt = dt; G.real += rawDt;
+    // C-20: Single canonical time source CLOCK (splits CLOCK.raw vs CLOCK.dt)
+    const dt = CLOCK.advance(rawDt, effScale);
+    G.dt = dt; G.real = CLOCK.now;
     const I = game.I, cam = game.cam;
     if (scr === 'title') cam.goalYaw += rawDt * 0.06;
     if (scr === 'none') cam.keys(rawDt, I.keys);
@@ -521,21 +641,33 @@ export const game: any = {
       const f = G.focus || _zero;
       const tier = QUALITY_TIERS[game.tierIdx];
       streamBuildings(f.x, f.z, WORLD.stream.maxOpsPerFrame, tier.promoteDist, tier.demoteDist);
-      // physics: fixed rate, scaled sim step (with non-nesting hesitation)
-      game.acc = (game.acc || 0) + rawDt;
+      // physics: fixed rate, v6.0 Part I 1.5 adaptive solver iterations (8 active collapse, 4 settle)
+      const activeCollapse = W.awake > 0 && (G.time - (W.lastCollapseAt ?? -99)) < 3.0;
+      phys.world.integrationParameters.numSolverIterations = activeCollapse ? SOLVER_V6.itersStructural : SOLVER_V6.itersSettle;
+      game.acc = (game.acc || 0) + CLOCK.raw;
       const h = WORLD.step;
       let steps = 0;
       const p0 = performance.now();
-      while (game.acc >= h && steps < 3) { game.acc -= h; phys.world.timestep = h * Math.max(0.05, effScale); phys.world.step(); steps++; }
-      if (steps === 3) game.acc = 0;
+      while (game.acc >= h && steps < SOLVER_V6.maxSubsteps) { game.acc -= h; phys.world.timestep = h * Math.max(0.05, effScale); phys.world.step(); steps++; }
+      if (steps === SOLVER_V6.maxSubsteps) game.acc = 0;
       if (steps > 0) {
         game.lastTickMs = (performance.now() - p0) / steps;
         game.physMs = lerp(game.physMs, game.lastTickMs, 0.1);
       }
       // Thermal clock runs strictly on RAW dt (100 ms fixed accumulator, catch-up clamped to 0.50 s)
-      guardedTick('thermal', () => { if (scr === 'none') updateThermal(rawDt); });
+      guardedTick('thermal', () => {
+        if (scr === 'none') updateThermal(CLOCK.raw);
+        // R2: 64x64 Heat Field DataTexture updated strictly every 200 ms on raw dt
+        heatField.step(CLOCK.raw, f.x, f.z, getThermalEmitters());
+      });
       guardedTick('pieces', () => { updatePieces(dt); updateDestruct(); });
       guardedTick('atmo', () => atmosphere.update(dt, f, fx, (bx, bz) => weapons.lightning(bx, 1, bz, 48, 'lightning', 8, 22, 1.3)));
+      // Part III 3.6: Triggered environment field check (rate-limited <= 4 refreshes / min)
+      game.envCheckT -= CLOCK.raw;
+      if (game.envCheckT <= 0) {
+        game.envCheckT = 1.0;
+        atmosphere.maybeRefreshEnv(G.scene, G.renderer, f, getThermalEmitters());
+      }
       challenges.update(dt, session.damage || 0);
       fx.update(dt, G.camera, G.pixH || window.innerHeight);
     } else fx.update(0, G.camera, G.pixH || window.innerHeight);
@@ -559,10 +691,14 @@ export const game: any = {
       } else lab.style.display = 'none';
     }
     const fl = document.getElementById('flash'); if (fl) fl.style.opacity = String(Math.min(1, G.flash || 0));
-    // thermal crossfade (300 ms)
-    game.thermalV = clamp(game.thermalV + ((G.thermal ? 1 : 0) - game.thermalV) * (1 - Math.exp(-rawDt / 0.1)), 0, 1);
-    game.post.uniforms.uThermal.value = game.thermalV; game.post.uniforms.uTime.value = G.real % 100;
-    game.post.uniforms.uGrain.value = ui.get().settings.reducedMotion ? 0 : 0.035;
+    // thermal crossfade (300 ms) + dust-scaled grain + high-tier subtle thermal air shimmer
+    game.thermalV = clamp(game.thermalV + ((G.thermal ? 1 : 0) - game.thermalV) * (1 - Math.exp(-CLOCK.raw / 0.1)), 0, 1);
+    game.post.uniforms.uThermal.value = game.thermalV;
+    game.post.uniforms.uTime.value = CLOCK.now % 1000;
+    const dustNorm = clamp((fx.dustP?.alive || 0) / 1400, 0, 1);
+    game.post.uniforms.uGrain.value = ui.get().settings.reducedMotion ? 0 : (0.018 + dustNorm * 0.032);
+    const isHigh = QUALITY_TIERS[game.tierIdx]?.name === 'high';
+    game.post.uniforms.uShimmer.value = isHigh && !ui.get().settings.reducedMotion ? heatField.maxStrength : 0;
     // audio
     game.audioT -= rawDt;
     if (game.audioT <= 0) { game.audioT = 0.1; audio.setCollapse(dt > 0 ? W.awake : 0); }
@@ -581,55 +717,103 @@ export const game: any = {
   },
   updateLook(_dt) {
     const sun = game.sun;
+    const tier = QUALITY_TIERS[game.tierIdx];
+    const sb = tier.name === 'high' ? SHADOW_BUDGET.high
+      : tier.name === 'med' ? SHADOW_BUDGET.medium
+      : tier.name === 'low' ? SHADOW_BUDGET.low : SHADOW_BUDGET.min;
+    // C-18: Freeze shadow camera frustum during active collapse (stops shadow crawl / waste)
+    const freeze = W.awake >= sb.freezeAwakeThreshold;
+    game.shadowFrozen = freeze;
+    if (freeze && game._shadowInitialized) return;
+    game._shadowInitialized = true;
     const f = G.focus || _zero;
-    const S = clamp((G.camDist || 300) * 0.9, 70, 480);
+    const S = clamp((G.camDist || 220) * 0.62 * (game.shadowRadiusScale || 1), sb.minRadiusM, sb.maxRadiusM);
+    // S-09 / Defect #14: Snap shadow camera target to texel multiples (zero shadow swimming)
+    const snapped = snapToShadowTexel(f.x, f.z, S, sb.size);
     const sd = atmosphere.sunDir;
-    sun.position.set(f.x + sd.x * 650, Math.max(80, sd.y * 650), f.z + sd.z * 650);
-    sun.target.position.set(f.x, 0, f.z);
+    sun.position.set(snapped.x + sd.x * 650, Math.max(80, sd.y * 650), snapped.z + sd.z * 650);
+    sun.target.position.set(snapped.x, 0, snapped.z);
+    sun.target.updateMatrixWorld();
     const sc = sun.shadow.camera;
     if (Math.abs(sc.right - S) > S * 0.06) { sc.left = -S; sc.right = S; sc.top = S; sc.bottom = -S; sc.near = 10; sc.far = 1600; sc.updateProjectionMatrix(); }
-    // sun/sky managed by atmosphere.apply() + atmosphere.update()
   },
-  // adaptive quality with hysteresis + frame metrics
+  // Part IV 4.4 & Part IX: 600-frame ring (median, p99, count > 33 ms) + single-item auto-degrade
   perf(rawDt, ms) {
-    game.frames.push(rawDt * 1000); if (game.frames.length > 300) game.frames.shift();
+    const frameMs = rawDt * 1000;
+    game.frames.push(frameMs); if (game.frames.length > 600) game.frames.shift();
+    game.ring600.push(frameMs);
     game.perfAcc += rawDt;
-    const fr = game.frames, n = Math.min(60, fr.length);
-    let s = 0; for (let i = fr.length - n; i < fr.length; i++) s += fr[i];
-    const avg = n > 0 ? s / n : 0;
-    if (ui.get().settings.quality === 'auto' && ui.get().screen === 'none' && avg > 0.01) {
-      if (avg > 20) { game.lowT += rawDt; game.highT = 0; } else if (avg < 14) { game.highT += rawDt; game.lowT = 0; } else { game.lowT = 0; game.highT = 0; }
+    const s60 = game.ring600.summary(60);
+    if (ui.get().settings.quality === 'auto' && ui.get().screen === 'none' && s60.n >= 30 && s60.medianMs > 0.01) {
+      if (s60.medianMs > 16.6) { game.lowT += rawDt; game.highT = 0; }
+      else if (s60.medianMs < 13.0) { game.highT += rawDt; game.lowT = 0; }
+      else { game.lowT = 0; game.highT = 0; }
       const now = performance.now();
       game.tierChanges = game.tierChanges.filter((t) => now - t < 60000);
-      if (game.tierChanges.length < 3) {
-        if (game.lowT > 2 && game.tierIdx < 3) { game.tierIdx++; game.lowT = 0; game.tierChanges.push(now); console.info('[quality] step down ->', QUALITY_TIERS[game.tierIdx].name, 'avg', avg.toFixed(1)); game.applySettings(); }
-        else if (game.highT > 10 && game.tierIdx > 0) { game.tierIdx--; game.highT = 0; game.tierChanges.push(now); console.info('[quality] step up ->', QUALITY_TIERS[game.tierIdx].name); game.applySettings(); }
+      if (game.tierChanges.length < 4) {
+        if (game.lowT > 2.0) {
+          game.lowT = 0;
+          if (game.degradeStep < 3) {
+            // Drop ONE feature at a time: 1=dust cap, 2=shadow radius, 3=bloom
+            game.degradeStep++;
+            game.tierChanges.push(now);
+            console.info('[v6 budget] single-item step down ->', ['', 'dust-cap', 'shadow-radius', 'bloom-off'][game.degradeStep], 'med60', s60.medianMs.toFixed(1), 'ms');
+            game.applySettings();
+          } else if (game.tierIdx < 3) {
+            game.tierIdx++;
+            game.degradeStep = 0;
+            game.tierChanges.push(now);
+            console.info('[v6 budget] tier step down ->', QUALITY_TIERS[game.tierIdx].name, 'med60', s60.medianMs.toFixed(1), 'ms');
+            game.applySettings();
+          }
+        } else if (game.highT > 10.0) {
+          game.highT = 0;
+          if (game.degradeStep > 0) {
+            game.degradeStep--;
+            game.tierChanges.push(now);
+            game.applySettings();
+          } else if (game.tierIdx > 0) {
+            game.tierIdx--;
+            game.tierChanges.push(now);
+            console.info('[v6 budget] tier step up ->', QUALITY_TIERS[game.tierIdx].name);
+            game.applySettings();
+          }
+        }
       }
     }
     if (game.perfAcc > 0.25) {
       game.perfAcc = 0;
-      const tail60 = fr.slice(-60).sort((a, b) => a - b);
-      const medMs = tail60.length ? tail60[tail60.length >> 1] : 16.67;
-      const medFps = medMs > 0.01 ? 1000 / medMs : 0;
-      let sorted = 0; for (const v of fr) sorted += v;
-      const mean300 = fr.length > 0 ? sorted / fr.length : 0;
+      const s600 = game.ring600.summary(600);
+      const medMs = s60.n ? s60.medianMs : 16.67;
+      const medFps = s60.n ? s60.medianFps : 60;
       const info = G.renderer.info;
-      const fps = avg > 0.01 ? 1000 / avg : 0;
       const th = getThermalStats();
+      const dl = disposalLedger.stats();
+      const sbSize = game.sun?.shadow?.mapSize?.x || 1024;
       game.metrics = {
-        fps, medFps, ms: avg, lastTickMs: game.lastTickMs || ms, ms300: mean300, frameWork: ms,
+        fps: medFps, medFps, ms: medMs, p99Ms: s600.p99Ms, over33: s600.over33,
+        lastTickMs: game.lastTickMs || ms, ms600Median: s600.medianMs, frameWork: ms,
         calls: info.render.calls, tris: info.render.triangles, geos: info.memory.geometries, tex: info.memory.textures,
         bodies: phys.world.bodies.len(), colliders: phys.world.colliders.len(), awake: W.awake, dyn: W.dynCount,
         emitters: th.emitters, maxTemp: th.maxTemp,
         physMs: game.physMs, heap: performance.memory ? performance.memory.usedJSHeapSize / 1048576 : 0,
         particles: fx.count(), tier: QUALITY_TIERS[game.tierIdx].name,
+        shadowSize: sbSize, shadowFrozen: game.shadowFrozen, degradeStep: game.degradeStep, liveRes: dl.live,
+        debugView: DEBUG_VIEWS[ui.get().debugView]?.name || 'OFF',
       };
       const st = ui.get();
-      // Auto-fade one-line diegetic after-report after 6 seconds
       if (st.afterReport && G.real - (W.lastReportAt || -99) > 6.5) ui.set({ afterReport: '' });
       if (st.showDebug || st.showPerf) {
         const m = game.metrics;
-        ui.set({ perf: { fps: m.fps, medFps: m.medFps, ms: m.ms, lastTickMs: m.lastTickMs, bodies: m.bodies, active: m.awake, emitters: m.emitters, calls: m.calls, tris: m.tris, tier: m.tier, physMs: m.physMs, mem: m.heap, particles: m.particles, lod0: W.promotedCount, lodTotal: W.buildings.length } });
+        ui.set({
+          perf: {
+            fps: m.fps, medFps: m.medFps, ms: m.ms, p99Ms: m.p99Ms, over33: m.over33,
+            lastTickMs: m.lastTickMs, bodies: m.bodies, active: m.awake, emitters: m.emitters,
+            calls: m.calls, tris: m.tris, tier: m.tier, physMs: m.physMs, mem: m.heap,
+            particles: m.particles, lod0: W.promotedCount, lodTotal: W.buildings.length,
+            shadowSize: m.shadowSize, shadowFrozen: m.shadowFrozen, liveRes: m.liveRes,
+          },
+        });
       }
       if (st.showStruct) {
         // Inspect hovered building, else nearest LOD0 building to camera focus

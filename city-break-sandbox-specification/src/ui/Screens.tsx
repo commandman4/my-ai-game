@@ -48,15 +48,16 @@ export function Screens() {
         <div className="text-center">
           <div className="text-[11px] uppercase tracking-[0.5em] text-slate-300">Destruction sandbox</div>
           <h1 className="text-6xl sm:text-8xl font-black tracking-tight text-white" style={{ textShadow: '0 4px 30px rgba(255,120,50,.6)' }}>CITY BREAK</h1>
-          <div className="text-slate-200 mt-1 tracking-widest">PORT MERIDIAN · v5.1 · 3.24 KM²</div>
+          <div className="text-slate-200 mt-1 tracking-widest">PORT MERIDIAN · v6.0 · 3.24 KM²</div>
+          <div className="text-[10px] uppercase tracking-[0.35em] text-amber-300/90 mt-0.5">The Weight and the Light</div>
         </div>
         <div className="glass rounded-2xl p-5 text-center max-w-md w-full">
           <div className="text-[10px] uppercase tracking-widest text-slate-400">Lifetime damage</div>
           <Money value={damage} className="text-4xl font-black text-orange-400 tabular-nums" />
           <div className="text-xs text-slate-300 mt-3 leading-relaxed">
             Drag to orbit · wheel zooms toward the cursor · right-drag pans · WASD/QE/RF move<br />
-            9 structural failure modes · 4-stage thermal fire · hold TAB cutaway · 4 contracts + 12 challenges<br />
-            F1 perf · F2 structure · F3 debug · F4 audit · V time · U weather · Z slow-mo · G detonate
+            Real structural mass · 9 failure modes · blackbody thermal fire · hold TAB cutaway<br />
+            F1 perf · F2 structure · F3–F8 shader views · F9 stats · V lighting · U weather · Z slow-mo · G detonate
           </div>
           <div className="flex gap-2 justify-center mt-4 flex-wrap">
             <button className="hud-btn on text-base" disabled={!ready} onClick={() => game.start()}>{ready ? 'Play' : loadMsg}</button>
@@ -130,7 +131,7 @@ export function Screens() {
         </Row>
         <Row label="Time of day (V)">
           <select className="bg-slate-800 rounded px-2 py-1" value={st.tod || 'noon'} onChange={(e) => set({ tod: e.target.value })}>
-            {['dawn', 'noon', 'dusk'].map((q) => <option key={q} value={q}>{q}</option>)}
+            {['overcast', 'noon', 'dusk', 'night', 'dawn'].map((q) => <option key={q} value={q}>{q === 'overcast' ? 'Overcast 09:00' : q === 'noon' ? 'Hard Sun 14:00' : q === 'dusk' ? 'Low Sun 18:30' : q === 'night' ? 'Night Fire-Lit' : 'Dawn'}</option>)}
           </select>
         </Row>
         <Row label="Weather (U)">

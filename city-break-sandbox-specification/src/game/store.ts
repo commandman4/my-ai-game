@@ -118,10 +118,11 @@ export const ui = createStore({
   bridgesIntact: 7,
   challenge: null as any,
   vehicle: null as null | { kind: string; hp: number; stage: number; ammo: string; hint: string; thermal: boolean },
-  perf: { fps: 60, medFps: 60, ms: 16, lastTickMs: 0, bodies: 0, active: 0, emitters: 0, calls: 0, tris: 0, tier: 'high', physMs: 0, mem: 0, particles: 0, lod0: 0, lodTotal: 0 },
+  perf: { fps: 60, medFps: 60, ms: 16, p99Ms: 16, over33: 0, lastTickMs: 0, bodies: 0, active: 0, emitters: 0, calls: 0, tris: 0, tier: 'med', physMs: 0, mem: 0, particles: 0, lod0: 0, lodTotal: 0, shadowSize: 1024, shadowFrozen: false, liveRes: 0 },
   showPerf: false,
   showStruct: false,
   showDebug: false,
+  debugView: 0, // 0=OFF, 1=F3 Structure, 2=F4 Condition, 3=F5 RootDepth, 4=F6 Damage, 5=F7 AlbedoFlat, 6=F8 FetchCount
   cutaway: false,
   structInfo: null as any,
   afterReport: '' as string,

@@ -372,8 +372,13 @@ export function collapse(b: any, opts: { immediate?: boolean } = {}) {
     report,
   });
 
-  // 200 ms hesitation on major primary collapse (raw dt, non-nesting)
-  if (b.gen === 1 && targetList.length >= 4 && !opts.immediate) triggerHesitation();
+  // v6.0 Part I 1.8: Generalised mass-driven hesitation (below 6,000 kg earns zero; 120..250 ms raw dt, non-nesting)
+  let clusterMassKg = 0;
+  for (let i = 0; i < targetList.length; i++) clusterMassKg += (targetList[i].massKg || (targetList[i].mass || 1) * 1000);
+  if (b.gen === 1 && targetList.length >= 4 && !opts.immediate) triggerHesitation(clusterMassKg);
+  if (clusterMassKg >= 4000 && !opts.immediate) {
+    fx.settleImpact(hinge.ux || b.cx, b.minY || 0, hinge.uz || b.cz, clusterMassKg * 0.45);
+  }
 
   let dispatched = 0;
   const now = G.time;
@@ -709,15 +714,34 @@ export function updateDestruct() {
 
 // ---- falling debris damages what it lands on; DOMINO applies 0.62 transfer boost ----
 let thumpT = 0;
+let curtainT = 0;
 function onFast(p: any, sp: number, t: any) {
   const prev = p.prevSp;
-  if (prev > 9 && sp < prev * 0.5 && p.mass > 1.5) {
+  const massKg = p.massKg || (p.mass || 0) * 1000;
+  if (prev > 8 && sp < prev * 0.5 && massKg > 450) {
     const m = MATERIALS[p.mat];
-    if (W.puff > 0) { W.puff--; fx.dust(t.x, Math.max(t.y - p.hy, 0.3), t.z, m.dust, 3 + Math.min(5, p.mass / 6), 3, 3, 1.5); }
-    if (G.real - thumpT > 0.07) { thumpT = G.real; audio.thump(clamp(p.mass / 60, 0.08, 0.5), 45 + rnd() * 30); }
-    if (p.mass > 15) fx.shakeAt(t.x, t.y, t.z, p.mass * sp * 0.6, 0.6);
+    const footY = Math.max(t.y - p.hy, 0.25);
+    if (W.puff > 0) {
+      W.puff--;
+      fx.dust(t.x, footY, t.z, m.dust, 3 + Math.min(5, Math.round(massKg / 5000)), 3, 3, 1.8);
+    }
+    // B2 delayed air-displacement dust curtain (110-180 ms) & B3 surface answer on heavy landings
+    if (massKg >= 3500 && footY < 4.5 && G.real - curtainT > 0.22) {
+      curtainT = G.real;
+      const rad = Math.max(p.hx, p.hz) * 1.9;
+      fx.dustCurtain(t.x, footY, t.z, m.dust, rad, massKg);
+      fx.surfaceAnswer(t.x, t.z, rad);
+    }
+    if (G.real - thumpT > 0.07) {
+      thumpT = G.real;
+      audio.thump(clamp(massKg / 45000, 0.08, 0.52), 42 + rnd() * 28);
+      if (audio.impactTail) audio.impactTail(p.mat, massKg);
+    }
+    // R3: Mass-driven settle camera impulse (80-140 ms latency, sqrt(mass))
+    if (massKg >= 2000) fx.settleImpact(t.x, t.y, t.z, massKg);
+    if (massKg > 12000) fx.shakeAt(t.x, t.y, t.z, (massKg / 1000) * sp * 0.45, 0.45, massKg);
   }
-  if (sp > 7 && p.mass > 3 && G.time - p.hitCd > 0.15) {
+  if (sp > 7 && massKg > 1200 && G.time - p.hitCd > 0.15) {
     const rad = Math.max(p.hx, p.hy, p.hz) + 0.35;
     const transfer = p.b.lastMode === 'DOMINO' ? MODE_TIMING.DOMINO.momentumTransfer * 2.2 : 1.0;
     const e = 0.5 * p.mass * sp * sp * 0.012 * transfer;
