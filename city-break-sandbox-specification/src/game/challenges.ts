@@ -18,10 +18,130 @@ export interface ChallengeDef {
   weather: 'clear' | 'rain' | 'storm';
   goalLabel: string;
   toolHint?: string;
-  check: (st: any) => { progress: number; target: number; done: boolean };
+  isContract?: boolean;
+  check: (st: any) => { progress: number; target: number; done: boolean; failReason?: string };
+}
+
+// Compute live fallen debris centroid & max horizontal spread relative to building footprint centre
+export function measureDebrisSpread(b: any) {
+  if (!b) return { fallen: 0, storeys: 0, centroidDist: 0, avgHoriz: 0, maxHoriz: 0, dx: 0, dz: 0 };
+  const floors = new Set<number>();
+  let n = 0, sx = 0, sz = 0, sumD = 0, maxD = 0;
+  for (const p of b.pieces) {
+    if (p.state === 0) continue;
+    floors.add(p.floor);
+    let px = p.cx, pz = p.cz;
+    if (p.state === 1 && p.body) { const t = p.body.translation(); px = t.x; pz = t.z; }
+    else if (p.state === 2 && p.comp?.body) { const t = p.comp.body.translation(); px = t.x + p.lx; pz = t.z + p.lz; }
+    // Horizontal travel from piece's OWN rest footprint (straight-down pancake measure)
+    const travel = Math.hypot(px - p.cx, pz - p.cz);
+    sx += px; sz += pz; sumD += travel; if (travel > maxD) maxD = travel;
+    n++;
+  }
+  if (n === 0) return { fallen: 0, storeys: 0, centroidDist: 0, avgHoriz: 0, maxHoriz: 0, dx: 0, dz: 0 };
+  const mx = sx / n - b.cx, mz = sz / n - b.cz;
+  return {
+    fallen: n,
+    storeys: floors.size,
+    centroidDist: Math.hypot(mx, mz),
+    avgHoriz: sumD / n,
+    maxHoriz: maxD,
+    dx: mx,
+    dz: mz,
+  };
 }
 
 export const CHALLENGES: ChallengeDef[] = [
+  // ---- v5.0 Mandatory Demolition Brief Contracts (1, 2, 3) + Proof Contract (THE MATCH) ----
+  {
+    id: 'v5_c1_two_charges', seed: 5001, title: '1 THE TWO CHARGES', district: 'downtown', isContract: true,
+    desc: 'Bring down three storeys with two charges.',
+    focus: [30, -28], dist: 64, timeLimit: 120, tod: 'noon', weather: 'clear', goalLabel: '3+ storeys, <=2 charges',
+    toolHint: 'c4',
+    check: (st) => {
+      const b = W.buildings.find((q: any) => q.contractTag === 'two_charges');
+      const m = measureDebrisSpread(b);
+      const used = st.chargesUsed || 0;
+      const withinCap = used <= 2;
+      const done = withinCap && used >= 1 && m.storeys >= 3 && m.centroidDist <= 6.0;
+      return {
+        progress: m.storeys,
+        target: 3,
+        done,
+        failReason: !withinCap ? `Charge budget exceeded (${used}/2)` : undefined,
+      };
+    },
+  },
+  {
+    id: 'v5_c2_direction', seed: 5002, title: '2 THE DIRECTION', district: 'downtown', isContract: true,
+    desc: 'Drop it away from the school.',
+    focus: [69, -29], dist: 72, timeLimit: 120, tod: 'noon', weather: 'clear', goalLabel: 'Fall away, 0 school hits',
+    toolHint: 'shaped',
+    check: () => {
+      const b = W.buildings.find((q: any) => q.contractTag === 'direction');
+      const school = W.buildings.find((q: any) => q.isSchool);
+      if (!b || !school) return { progress: 0, target: 100, done: false };
+      const schoolHits = school.pieces.filter((p: any) => p.state !== 0 || p.dmg > 0.05).length;
+      const m = measureDebrisSpread(b);
+      const frac = m.fallen / Math.max(1, b.pieces.length);
+      const toSx = school.cx - b.cx, toSz = school.cz - b.cz;
+      // Prefer logged hinge direction if pieces just detached, fallback to debris centroid shift
+      const log = b.collapseLog && b.collapseLog.length ? b.collapseLog[0] : null;
+      const fx = m.centroidDist > 0.4 ? m.dx : (log ? log.dirX : 0);
+      const fz = m.centroidDist > 0.4 ? m.dz : (log ? log.dirZ : 0);
+      const dot = fx * toSx + fz * toSz;
+      const away = dot < 0 && (Math.hypot(fx, fz) > 0.1);
+      const pct = Math.min(100, Math.round((frac / 0.25) * 100));
+      return {
+        progress: schoolHits > 0 ? 0 : pct,
+        target: 100,
+        done: schoolHits === 0 && frac >= 0.25 && away,
+        failReason: schoolHits > 0 ? `School collateral (${schoolHits} pieces)` : undefined,
+      };
+    },
+  },
+  {
+    id: 'v5_c3_pancake', seed: 5003, title: '3 THE PANCAKE', district: 'downtown', isContract: true,
+    desc: 'Make it fall straight down.',
+    focus: [30, -28], dist: 64, timeLimit: 120, tod: 'noon', weather: 'clear', goalLabel: 'PANCAKE, 4+ storeys',
+    toolHint: 'c4',
+    check: () => {
+      const b = W.buildings.find((q: any) => q.contractTag === 'two_charges');
+      if (!b) return { progress: 0, target: 4, done: false };
+      const m = measureDebrisSpread(b);
+      const isPancake = b.lastMode === 'PANCAKE' || (b.collapseLog || []).some((e: any) => e.mode === 'PANCAKE');
+      const tight = m.avgHoriz <= 5.0 && m.maxHoriz <= 8.0;
+      return {
+        progress: m.storeys,
+        target: 4,
+        done: isPancake && m.storeys >= 4 && tight,
+      };
+    },
+  },
+  {
+    id: 'v5_c10_the_match', seed: 5010, title: 'THE MATCH', district: 'downtown', isContract: true,
+    desc: 'Two different failures on two identical towers.',
+    focus: [48, -68], dist: 88, timeLimit: 180, tod: 'noon', weather: 'clear', goalLabel: '2 distinct modes, 1 tool',
+    toolHint: 'hammer',
+    check: (st) => {
+      const a = W.buildings.find((q: any) => q.contractTag === 'match_a');
+      const b = W.buildings.find((q: any) => q.contractTag === 'match_b');
+      if (!a || !b) return { progress: 0, target: 2, done: false };
+      const mA = a.lastMode && a.lastMode !== 'NONE' ? a.lastMode : '';
+      const mB = b.lastMode && b.lastMode !== 'NONE' ? b.lastMode : '';
+      const tools = st.toolsUsed ? st.toolsUsed.size : 0;
+      const sameTool = tools <= 1;
+      const distinct = !!(mA && mB && mA !== mB);
+      const prog = (mA ? 1 : 0) + (mB && mB !== mA ? 1 : 0);
+      return {
+        progress: prog,
+        target: 2,
+        done: distinct && sameTool,
+        failReason: !sameTool ? 'Used more than one tool' : undefined,
+      };
+    },
+  },
+  // ---- v3.0 Port Meridian District Challenges ----
   {
     id: 'c01_downtown_topple', seed: 1001, title: 'Financial Collapse', district: 'downtown',
     desc: 'Bring down 4 Downtown buildings before the clock runs out.',
@@ -125,7 +245,7 @@ export const challenges: any = {
   active: null as ChallengeDef | null,
   status: 'idle' as 'idle' | 'running' | 'won' | 'lost',
   elapsed: 0,
-  st: { downBy: {} as Record<string, number>, arcs: 0, vehicles: 0, damage: 0, levs: 0 },
+  st: { downBy: {} as Record<string, number>, arcs: 0, vehicles: 0, damage: 0, levs: 0, chargesUsed: 0, toolsUsed: new Set<string>() },
   startDamage: 0,
   completed: new Set<string>(),
 
@@ -136,7 +256,7 @@ export const challenges: any = {
     challenges.status = 'running';
     challenges.elapsed = 0;
     challenges.startDamage = curDamage;
-    challenges.st = { downBy: {}, arcs: 0, vehicles: 0, damage: 0, levs: 0 };
+    challenges.st = { downBy: {}, arcs: 0, vehicles: 0, damage: 0, levs: 0, chargesUsed: 0, toolsUsed: new Set<string>() };
     challenges.pushUI();
     return def;
   },
@@ -171,6 +291,8 @@ export const challenges: any = {
         id: def.id,
         title: def.title,
         desc: def.desc,
+        isContract: !!def.isContract,
+        failReason: r.failReason || '',
         status: challenges.status,
         left: Math.max(0, def.timeLimit - challenges.elapsed),
         progress: r.progress,
@@ -198,5 +320,7 @@ bus.on('vehicle_down', () => {
 bus.on('weapon', (e) => {
   if (challenges.status !== 'running') return;
   if (e?.id === 'levitator') challenges.st.levs++;
+  if (e?.id === 'tnt' || e?.id === 'c4' || e?.id === 'shaped') challenges.st.chargesUsed = (challenges.st.chargesUsed || 0) + 1;
+  if (e?.id && e.id !== 'reverser') challenges.st.toolsUsed?.add(e.id);
 });
 void G;

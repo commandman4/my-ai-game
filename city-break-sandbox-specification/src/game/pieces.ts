@@ -9,6 +9,10 @@ import { getTexturePack, MAT_LAYER, TILE_METRES } from './textures';
 import { fx } from './fx';
 import { addDamage } from './stats';
 import { audio } from './audio';
+import {
+  STRUCT_CFG, ROLE_RGB, UNSUPPORTED_RGB, GHOST_RGB,
+  tagBuildingRoles, buildContactGraph, floodFillBuilding, computeDiegeticRGB,
+} from './structure';
 
 export const W: any = {
   pieces: [], buildings: [], dynOrder: [], compounds: [], grid: new Map(),
@@ -21,6 +25,10 @@ export const W: any = {
   snapshots: [] as any[],
   maxSnapshots: 3,
   texPack: null as any,
+  cutaway: false,
+  ghostSet: new Set<any>(),
+  lastReport: '',
+  lastReportAt: -99,
 };
 
 export function addBuilding(o: any) {
@@ -35,6 +43,15 @@ export function addBuilding(o: any) {
     avgR: 0.6, avgG: 0.6, avgB: 0.6,
     alwaysLod0: !!(o.landmark || o.kind === 'bridge' || o.alwaysLod0),
     bridgeId: o.bridgeId ?? -1,
+    gen: 0,
+    lastMode: 'NONE',
+    lastReport: '',
+    avgDegree: 0,
+    graphEdges: 0,
+    lastFillU: 0,
+    lastFillR: [] as number[],
+    rootLabels: {} as Record<number, string>,
+    lastGraphRebuild: -99,
     ...(o.extra || {}),
   };
   W.buildings.push(b);
@@ -55,8 +72,14 @@ export function addPiece(b: any, shape: number, cx, cy, cz, hx, hy, hz, matKey: 
     mass: mat.density * vol, value: 0, body: null, collider: null, comp: null, lx: 0, ly: 0, lz: 0,
     r: col.r, g: col.g, bl: col.b, style: o.style || 0, kind: o.kind || '', electronic: !!o.electronic,
     flam: o.flam ?? (matKey === 'wood' || matKey === 'leaf' ? 1 : matKey === 'brick' ? 0.25 : 0),
-    up: [], side: [],
+    up: [], side: [], nb: [], needs: o.needs || null,
     root: o.root !== undefined ? !!o.root : (cy - hy < 0.3 && cy - hy > -0.35),
+    role: o.role, cladding: !!o.cladding, rootTag: o.rootTag || '',
+    isCantilever: !!o.isCantilever, isBrace: !!o.isBrace, isRowFacade: !!o.isRowFacade,
+    cleanCut: false,
+    cond: 1.0, temp: 20.0, spall: 0, timberMass: 1.0, moved: false,
+    roots: [] as number[], rootGroup: 0, hops: 0x7fffffff, prevHops: 0x7fffffff,
+    prevRootsKey: '', supported: false, loadAbove: 0,
     inst: 0, mesh: null, counted: false, t0: 0, prevSp: 0, hitCd: 0, synced: true,
     conductive: !!o.conductive || matKey === 'steel', lit: !!o.lit,
   };
@@ -75,10 +98,18 @@ function buildAdjacency(b: any) {
     const a = P[i];
     for (let j = i + 1; j < P.length; j++) {
       const c = P[j];
-      if (Math.abs(a.cx - c.cx) > a.hx + c.hx + EPS || Math.abs(a.cz - c.cz) > a.hz + c.hz + EPS || Math.abs(a.cy - c.cy) > a.hy + c.hy + EPS) continue;
-      if (c.cy - c.hy >= a.cy + a.hy - EPS) a.up.push(j);
-      else if (a.cy - a.hy >= c.cy + c.hy - EPS) c.up.push(i);
-      else { a.side.push(j); c.side.push(i); }
+      const ovX = (a.hx + c.hx) - Math.abs(a.cx - c.cx);
+      const ovZ = (a.hz + c.hz) - Math.abs(a.cz - c.cz);
+      const ovY = (a.hy + c.hy) - Math.abs(a.cy - c.cy);
+      if (ovX < -EPS || ovZ < -EPS || ovY < -EPS) continue;
+      const horizBearing = ovX > 0.04 && ovZ > 0.04;
+      if (c.cy - c.hy >= a.cy + a.hy - EPS) {
+        if (horizBearing) a.up.push(j);
+      } else if (a.cy - a.hy >= c.cy + c.hy - EPS) {
+        if (horizBearing) c.up.push(i);
+      } else {
+        a.side.push(j); c.side.push(i);
+      }
     }
   }
 }
@@ -415,6 +446,9 @@ export function finalize(initialFocusX = 0, initialFocusZ = 0) {
     b.lodIdx = bi;
     b.lod = 1;
     buildAdjacency(b);
+    tagBuildingRoles(b);
+    buildContactGraph(b);
+    floodFillBuilding(b);
     b.standing = b.pieces.length;
     const v = b.value / Math.max(1, b.pieces.length);
     let ar = 0, ag = 0, ab = 0;
@@ -452,13 +486,22 @@ export function finalize(initialFocusX = 0, initialFocusZ = 0) {
   W.snapshots.length = 0;
 }
 
+function resolvePieceRGB(p: any): [number, number, number] {
+  if (W.ghostSet.size > 0 && W.ghostSet.has(p)) return GHOST_RGB;
+  if (W.cutaway && p.state === 0) {
+    if (!p.cladding && (!p.roots || p.roots.length === 0)) return UNSUPPORTED_RGB;
+    return ROLE_RGB[p.role] || ROLE_RGB[1];
+  }
+  return computeDiegeticRGB(p);
+}
+
 function writeStatic(p: any) {
   _v1.set(p.cx, p.cy, p.cz); _q1.identity();
   _s1.set(p.hx * 2, p.hy * 2, p.shape ? p.hx * 2 : p.hz * 2);
   _m1.compose(_v1, _q1, _s1);
   p.mesh.setMatrixAt(p.inst, _m1);
-  const k = 1 - clamp(p.dmg, 0, 1) * 0.55;
-  _c1.setRGB(p.r * k, p.g * k, p.bl * k);
+  const rgb = resolvePieceRGB(p);
+  _c1.setRGB(rgb[0], rgb[1], rgb[2]);
   p.mesh.setColorAt(p.inst, _c1);
 }
 
@@ -472,11 +515,41 @@ function makeStaticCollider(p: any) {
 }
 
 export function setColor(p: any) {
-  const k = 1 - clamp(p.dmg, 0, 1) * 0.55;
-  _c1.setRGB(p.r * k, p.g * k, p.bl * k);
+  const rgb = resolvePieceRGB(p);
+  _c1.setRGB(rgb[0], rgb[1], rgb[2]);
   p.mesh.setColorAt(p.inst, _c1); W.dirtyC = true;
 }
 export function setRaw(p: any, r: number, g: number, b: number) { _c1.setRGB(r, g, b); p.mesh.setColorAt(p.inst, _c1); W.dirtyC = true; }
+
+// Instant structural cutaway toggle (hold TAB): pure instanceColor swap, zero material cloning.
+export function setCutaway(on: boolean) {
+  if (W.cutaway === on) return;
+  W.cutaway = on;
+  for (let i = 0; i < W.buildings.length; i++) {
+    const b = W.buildings[i];
+    if (b.lod !== 0) continue;
+    for (let j = 0; j < b.pieces.length; j++) {
+      const p = b.pieces[j];
+      if (p.state === 0 && !p.demoted) setColor(p);
+    }
+  }
+}
+
+export function setGhostPieces(list: any[]) {
+  const prev = W.ghostSet;
+  const next = new Set<any>(list);
+  W.ghostSet = next;
+  prev.forEach((p: any) => { if (!next.has(p) && p.state === 0 && !p.demoted) setColor(p); });
+  next.forEach((p: any) => { if (!prev.has(p) && p.state === 0 && !p.demoted) setColor(p); });
+}
+
+export function writeStaticOffset(p: any, dy = 0, rx = 0, rz = 0, dx = 0, dz = 0) {
+  _pos.set(p.cx + dx, p.cy + dy, p.cz + dz);
+  _qq.setFromEuler(new THREE.Euler(rx, 0, rz));
+  _sc.set(p.hx * 2, p.hy * 2, p.shape ? p.hx * 2 : p.hz * 2);
+  _m1.compose(_pos, _qq, _sc);
+  p.mesh.setMatrixAt(p.inst, _m1); W.dirtyM = true;
+}
 
 const _pos = new THREE.Vector3(), _qq = new THREE.Quaternion(), _sc = new THREE.Vector3();
 function writeMatrix(p: any, x, y, z, qx, qy, qz, qw) {
@@ -515,7 +588,7 @@ export function release(p: any, vx = 0, vy = 0, vz = 0, wx = 0, wy = 0, wz = 0, 
   d.setDensity(mat.density).setFriction(0.75).setRestitution(mat.restitution).setCollisionGroups(CG_DEBRIS);
   p.collider = w.createCollider(d, body);
   phys.colliderToPiece.set(p.collider.handle, p);
-  p.body = body; p.state = 1; p.demoted = false; p.t0 = G.time; p.synced = false; p.prevSp = 0;
+  p.body = body; p.state = 1; p.moved = true; p.roots.length = 0; p.supported = false; p.demoted = false; p.t0 = G.time; p.synced = false; p.prevSp = 0;
   W.dynOrder.push(p); W.dynCount++;
   afterLeave(p, quiet);
 }
@@ -551,7 +624,7 @@ export function makeCompound(list: any[], vx = 0, vy = 0, vz = 0, tipX = 0, tipZ
     d.setTranslation(p.cx - cx, p.cy - cy, p.cz - cz).setDensity(mat.density).setFriction(0.7).setRestitution(0.05).setCollisionGroups(CG_DEBRIS);
     p.collider = w.createCollider(d, body);
     phys.colliderToPiece.set(p.collider.handle, p);
-    p.state = 2; p.demoted = false; p.comp = comp; p.lx = p.cx - cx; p.ly = p.cy - cy; p.lz = p.cz - cz; p.t0 = G.time;
+    p.state = 2; p.moved = true; p.roots.length = 0; p.supported = false; p.demoted = false; p.comp = comp; p.lx = p.cx - cx; p.ly = p.cy - cy; p.lz = p.cz - cz; p.t0 = G.time;
     afterLeave(p, true);
     W.dynCount++;
     comp.mass += p.mass;
@@ -676,7 +749,7 @@ export function restoreSnapshot(cx?: number, cz?: number, radius?: number): { re
         }
       }
       p.body = null; p.comp = null; p.collider = null;
-      p.state = 0; p.dmg = snap.dmg[i]; p.emp = false; p.counted = false; p.lowT = 0; p.prevSp = 0;
+      p.state = 0; p.dmg = snap.dmg[i]; p.moved = false; p.cleanCut = false; p.emp = false; p.counted = false; p.lowT = 0; p.prevSp = 0;
       if (p.b.lod === 0) { p.demoted = false; makeStaticCollider(p); writeStatic(p); }
       else { p.demoted = true; hidePiece(p); }
       restored++;
@@ -694,6 +767,9 @@ export function restoreSnapshot(cx?: number, cz?: number, radius?: number): { re
     b.fallen = b.pieces.length - st;
     b.destroyed = st === 0 && b.pieces.length > 0;
     b.dirty = false;
+    b.gen = 0;
+    buildContactGraph(b);
+    floodFillBuilding(b);
   }
   W.dirtyM = W.dirtyC = true;
   W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true;
@@ -748,6 +824,18 @@ export function updatePieces(dt: number) {
       c.prevSp = Math.max(sp, c.prevSp * 0.9);
     }
   }
+  // Constitutional awake-body cap (<= 1200): sleep oldest dynamic pieces first, never delete
+  if (awake > STRUCT_CFG.MAX_AWAKE) {
+    let excess = awake - STRUCT_CFG.MAX_AWAKE;
+    for (let i = 0; i < order.length && excess > 0; i++) {
+      const p = order[i];
+      if (p.state === 1 && p.body && !p.body.isSleeping() && tnow - p.t0 > 0.25) {
+        p.body.sleep();
+        excess--;
+        awake--;
+      }
+    }
+  }
   W.awake = awake;
   cullTimer += dt;
   if (cullTimer > 0.5) { cullTimer = 0; cullToBudget(); }
@@ -771,17 +859,24 @@ export function resetPieces(focusX = 0, focusZ = 0) {
   const w = phys.world;
   for (const c of W.compounds) if (c.body) { w.removeRigidBody(c.body); c.body = null; }
   W.compounds.length = 0;
+  W.cutaway = false;
+  W.ghostSet.clear();
+  W.lastReport = '';
+  W.lastReportAt = -99;
   for (const p of W.pieces) {
     if (p._split) delete p._split;
     if (p.state === 1 && p.body) { phys.colliderToPiece.delete(p.collider.handle); w.removeRigidBody(p.body); }
     else if (p.state === 2 && p.collider) { phys.colliderToPiece.delete(p.collider.handle); }
     else if (p.state === 0) {
-      if (p.dmg > 0 || p.emp) { p.dmg = 0; p.emp = false; if (!p.demoted) writeStatic(p); }
+      const dirtyLook = p.dmg > 0 || p.emp || p.cond < 1 || p.temp > 20.5 || p.spall > 0 || p.moved;
+      p.dmg = 0; p.emp = false; p.cond = 1.0; p.temp = 20.0; p.spall = 0; p.timberMass = 1.0; p.moved = false; p.cleanCut = false;
+      if (dirtyLook && !p.demoted) writeStatic(p);
       p.counted = false; p.hitCd = 0; p.lowT = 0; p.prevSp = 0;
       continue;
     }
     p.body = null; p.comp = null; p.collider = null;
-    p.state = 0; p.dmg = 0; p.emp = false; p.counted = false; p.hitCd = 0; p.lowT = 0; p.prevSp = 0;
+    p.state = 0; p.dmg = 0; p.emp = false; p.cond = 1.0; p.temp = 20.0; p.spall = 0; p.timberMass = 1.0; p.moved = false; p.cleanCut = false;
+    p.counted = false; p.hitCd = 0; p.lowT = 0; p.prevSp = 0;
     if (p.b.lod === 0) {
       p.demoted = false;
       makeStaticCollider(p);
@@ -793,8 +888,11 @@ export function resetPieces(focusX = 0, focusZ = 0) {
   }
   W.dynOrder.length = 0; W.dynCount = 0; W.awake = 0; cullTimer = 0; W.snapshots.length = 0;
   for (const b of W.buildings) {
+    const hadChange = b.fallen > 0 || b.gen > 0 || b.lastMode !== 'NONE' || b.dirty;
     b.standing = b.pieces.length; b.destroyed = false; b.fallen = 0; b.dirty = false;
     b.srcs.clear(); b.sliced = -99; b.timers = 0; b.passFrac = 0; b.lastX = b.cx; b.lastZ = b.cz;
+    b.gen = 0; b.lastMode = 'NONE'; b.lastReport = ''; b.lastGraphRebuild = -99;
+    if (hadChange) { buildContactGraph(b); floodFillBuilding(b); }
   }
   // Deterministically align LOD0/LOD1 with initial focus window for exact collider parity across resets
   const p2 = WORLD.stream.promoteDist * WORLD.stream.promoteDist;

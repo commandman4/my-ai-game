@@ -20,8 +20,18 @@ import { audio } from '../src/game/audio';
 import { GodCamera } from '../src/game/camera';
 import { fx } from '../src/game/fx';
 import { buildCity, city } from '../src/game/city';
-import { W, queryStanding, updatePieces, resetPieces, release, streamBuildings, promoteAll, takeSnapshot, restoreSnapshot } from '../src/game/pieces';
-import { initDestruct, updateDestruct, resetDestruct, damagePiece, dynamicInRadius, boom } from '../src/game/destruct';
+import fs from 'node:fs';
+import { W, queryStanding, updatePieces, resetPieces, release, streamBuildings, promoteAll, takeSnapshot, restoreSnapshot, setCutaway } from '../src/game/pieces';
+import {
+  initDestruct, updateDestruct, updateThermal, resetDestruct, damagePiece, dynamicInRadius, boom,
+  removePieceDirect, ignitePiece, extinguish, getThermalStats, getThermalEmitters, collapse,
+} from '../src/game/destruct';
+import {
+  STRUCT_CFG, ROLE, ALL_MODES, THERMAL_CURVES, strengthAt, thermalStage,
+  floodFillBuilding, classifyFailure, predictRemoval, formatAfterReport, structureSummary,
+  HESITATION, triggerHesitation, updateHesitation, resetHesitation,
+  ERRORS, fault, clearErrorRing, guardedTick, resetGuardedSystems,
+} from '../src/game/structure';
 import { weapons } from '../src/game/weapons';
 import { disasters } from '../src/game/disasters';
 import { vehicles } from '../src/game/vehicles';
@@ -410,11 +420,15 @@ function stepFrames(n: number, dt = 1 / 60) {
     assert.ok(frame, 'expected a building with needs anchors');
     const anchor = frame.pieces.find((p) => p.root && frame.pieces.some((q) => q.needs?.includes(p.li)));
     assert.ok(anchor, 'expected a root anchor piece referenced by needs');
-    // Steel takes two hits (damage capped at 0.5 per hit)
+    // Steel takes two hits (damage capped at ~0.5 per hit)
     damagePiece(anchor, anchor.tough * 2, 'test', anchor.cx, anchor.cy, anchor.cz, 0.2);
     damagePiece(anchor, anchor.tough * 2, 'test', anchor.cx, anchor.cy, anchor.cz, 0.2);
+    // Pipe Rack classifies as CANTILEVER (1.25 s quadratic droop hold with zero break, then root snap)
     stepFrames(30);
-    assert.ok(frame.standing < frame.pieces.length - 1, 'breaking an anchor leg should drop dependent pieces');
+    assert.equal(frame.lastMode, 'CANTILEVER', 'overhanging steel pipe rack should classify as CANTILEVER');
+    assert.equal(frame.standing, frame.pieces.length - 1, 'CANTILEVER holds with zero detachment during 1.25 s droop');
+    stepFrames(60);
+    assert.ok(frame.standing < frame.pieces.length - 1, 'breaking an anchor leg should drop dependent pieces after droop');
   });
 
   await test('resetPieces clears emp, lowT, prevSp, _split, awake, and building tracking', () => {
@@ -491,7 +505,7 @@ function stepFrames(n: number, dt = 1 / 60) {
   await test('D1 negative: heli missile armed in flight damages wall 18 m ahead without hurting shooter', () => {
     fullReset();
     streamBuildings(0, -150, Infinity);
-    const b = W.buildings.find((x) => x.kind === 'building' && x.district === 'downtown' && x.pieces.length > 20);
+    const b = W.buildings.find((x) => x.kind === 'building' && x.district === 'downtown' && !x.contractTag && x.top >= 18 && x.pieces.length > 20);
     assert.ok(b, 'expected downtown building');
     const standing0 = b.standing;
     const heli = vehicles.spawn('heli', b.cx, b.cz - 34, { y: 12, yaw: 0 });
@@ -645,11 +659,12 @@ function stepFrames(n: number, dt = 1 / 60) {
     assert.equal(weapons.entities.length, 0);
   });
 
-  await test('B8: 12 seeded challenges cover all districts & evaluate win state', () => {
+  await test('B8: 16 seeded challenges (4 v5.0 contracts + 12 district) evaluate win state', () => {
     fullReset();
-    assert.equal(CHALLENGES.length, 12);
+    assert.equal(CHALLENGES.length, 16);
+    assert.equal(CHALLENGES.filter((c) => c.isContract).length, 4);
     const seeds = new Set(CHALLENGES.map((c) => c.seed));
-    assert.equal(seeds.size, 12, 'each challenge must have a unique deterministic seed');
+    assert.equal(seeds.size, 16, 'each challenge must have a unique deterministic seed');
     const def = challenges.start('c03_cut_river', 0);
     assert.ok(def);
     assert.equal(challenges.status, 'running');
@@ -662,6 +677,328 @@ function stepFrames(n: number, dt = 1 / 60) {
     city.bridges[1].intact = true;
     city.bridges[2].intact = true;
     challenges.stop();
+  });
+
+  // ---- v5.0 Milestone & Gate Regression Tests (M1-M8) ----
+  await test('v5 M1: 5 support roles cover every piece across all buildings & 0 proving unsupported', () => {
+    fullReset();
+    const globalCounts = [0, 0, 0, 0, 0];
+    for (const b of W.buildings) {
+      const sum = structureSummary(b);
+      const totalRoles = sum.counts.reduce((a, c) => a + c, 0);
+      assert.equal(totalRoles, b.pieces.length, `${b.name} role counts must sum to piececount`);
+      for (let i = 0; i < 5; i++) globalCounts[i] += sum.counts[i];
+    }
+    for (let i = 0; i < 5; i++) assert.ok(globalCounts[i] > 0, `expected non-zero pieces for role ${i}`);
+    for (const tag of ['two_charges', 'direction', 'match_a', 'match_b']) {
+      const b = W.buildings.find((q) => q.contractTag === tag);
+      assert.ok(b, `missing proving building ${tag}`);
+      assert.equal(b.pieces.filter((p) => !p.cladding && p.roots.length === 0).length, 0, `${b.name} must start 100% supported`);
+    }
+  });
+
+  await test('v5 M2/G1: upward BFS preserves distinct root IDs & moved debris never supports', () => {
+    fullReset();
+    const annex = W.buildings.find((q) => q.contractTag === 'direction');
+    assert.ok(annex);
+    const midSlab = annex.pieces.find((p) => p.floor === 0 && p.role === ROLE.SLAB && Math.abs(p.cz - annex.cz) < 0.5);
+    assert.ok(midSlab, 'expected mid-span slab on Harbour Annex');
+    assert.equal(midSlab.roots.length, 2, `mid slab must preserve BOTH root IDs (north + south), got ${midSlab.roots}`);
+    const northId = annex.pieces.find((p) => p.root && p.rootTag === 'north').rootGroup;
+    const southWalls = annex.pieces.filter((p) => p.floor === 0 && p.root && p.rootTag === 'south');
+    // Rule 2: setting moved=true revokes support immediately without deleting collider
+    for (const sw of southWalls) sw.moved = true;
+    const res = floodFillBuilding(annex);
+    assert.deepEqual(midSlab.roots, [northId], 'after south wall moves, mid slab must hold ONLY north root ID');
+    assert.ok(res.U.length >= 15, `expected south bay unsupported (>=15 pcs), got ${res.U.length}`);
+    assert.deepEqual(res.R, [northId], 'adjacent boundary R must contain only north root ID');
+  });
+
+  await test('v5 M3/C2: classifier is strictly weapon-free & same tool produces distinct modes on twins', () => {
+    const src = fs.readFileSync(new URL('../src/game/structure.ts', import.meta.url), 'utf8');
+    const start = src.indexOf('export function classifyFailure(');
+    const end = src.indexOf('// ---- One-Line Diegetic After-Report');
+    assert.ok(start > 0 && end > start, 'classifyFailure block must be found');
+    const body = src.slice(start, end).toLowerCase();
+    for (const forbidden of ['weapon', 'hammer', 'shaped', 'tnt', 'c4', 'missile', 'nuke', 'harbour annex', 'twin tower']) {
+      assert.equal(body.includes(forbidden), false, `classifyFailure must not reference "${forbidden}"`);
+    }
+    // Identical Twin Tower A & Twin Tower B attacked with the SAME tool ('hammer')
+    fullReset();
+    const twinA = W.buildings.find((q) => q.contractTag === 'match_a');
+    const twinB = W.buildings.find((q) => q.contractTag === 'match_b');
+    // Twin A: remove south ground columns -> LEAN_TO
+    for (const p of twinA.pieces.filter((q) => q.floor === 0 && q.rootTag === 'south')) {
+      removePieceDirect(p, { src: 'hammer' });
+    }
+    collapse(twinA);
+    // Twin B: remove ALL perimeter ground columns (keeping core!) -> A_FRAME
+    for (const p of twinB.pieces.filter((q) => q.floor === 0 && q.root && q.role === ROLE.COLUMN)) {
+      removePieceDirect(p, { src: 'hammer' });
+    }
+    collapse(twinB);
+    assert.equal(twinA.lastMode, 'LEAN_TO', `Twin A expected LEAN_TO, got ${twinA.lastMode}`);
+    assert.equal(twinB.lastMode, 'A_FRAME', `Twin B expected A_FRAME, got ${twinB.lastMode}`);
+    assert.notEqual(twinA.lastMode, twinB.lastMode, 'identical towers must fail differently from support pattern alone');
+  });
+
+  await test('v5 M4/G2: distinct modes & motion holds (PANCAKE, LEAN_TO, A_FRAME, CANTILEVER, V_FRAME, ZIPPER, DOMINO, INSTABILITY, SECTION)', () => {
+    // 1. PANCAKE on Soft-Story Flats (remove all 4 ground columns)
+    fullReset();
+    const flats = W.buildings.find((q) => q.contractTag === 'two_charges');
+    for (const p of flats.pieces.filter((q) => q.floor === 0 && q.role === ROLE.COLUMN)) removePieceDirect(p, { src: 'c4' });
+    collapse(flats);
+    assert.equal(flats.lastMode, 'PANCAKE');
+    const atZero = flats.standing;
+    stepFrames(40);
+    assert.ok(flats.standing < atZero, 'PANCAKE must stagger upper floors downward over time');
+
+    // 2. LEAN_TO hold 600 ms zero detachment on Harbour Annex
+    fullReset();
+    const annex = W.buildings.find((q) => q.contractTag === 'direction');
+    for (const p of annex.pieces.filter((q) => q.floor === 0 && q.rootTag === 'south')) removePieceDirect(p, { src: 'shaped' });
+    collapse(annex);
+    assert.equal(annex.lastMode, 'LEAN_TO');
+    const afterCut = annex.standing;
+    stepFrames(25); // 0.42 s < 0.60 s hold
+    assert.equal(annex.standing, afterCut, 'LEAN_TO must hold with ZERO detachment for 600 ms');
+    stepFrames(70); // past 0.60 s hold + wave
+    assert.ok(annex.standing < afterCut - 10, 'LEAN_TO must release after 600 ms hold');
+
+    // 3. CANTILEVER canopy on Twin Tower A (1.25 s droop hold then snap)
+    fullReset();
+    const twinA = W.buildings.find((q) => q.contractTag === 'match_a');
+    const prop = twinA.pieces.find((q) => q.rootTag === 'east_prop');
+    removePieceDirect(prop, { src: 'hammer' });
+    collapse(twinA);
+    assert.equal(twinA.lastMode, 'CANTILEVER');
+    const canopy = twinA.pieces.find((q) => q.isCantilever);
+    stepFrames(50); // 0.83 s < 1.25 s
+    assert.equal(canopy.state, 0, 'CANTILEVER canopy must remain attached while drooping');
+    stepFrames(40); // 1.50 s > 1.25 s
+    assert.equal(canopy.state, 1, 'CANTILEVER canopy must snap after 1.25 s');
+
+    // 4. Synthetic support-pattern checks for V_FRAME, ZIPPER, DOMINO, INSTABILITY, SECTION
+    const mkP = (cx, cy, cz, role, opts = {}) => ({
+      cx, cy, cz, hx: 1.5, hy: 0.5, hz: 1.5, state: 0, moved: false, role, floor: Math.floor(cy / 3),
+      roots: [], root: false, hops: 1, prevHops: 1, prevRootsKey: '1', supported: true, ...opts,
+    });
+    const bV = { cx: 0, cz: 0, minX: -12, maxX: 12, minZ: -6, maxZ: 6, minY: 0, top: 6, kind: 'building', pieces: [] };
+    const uV = [mkP(0, 3, 0, ROLE.SLAB)];
+    const lV = [mkP(-8, 3, 0, ROLE.SLAB, { roots: [1] }), mkP(8, 3, 0, ROLE.SLAB, { roots: [2] })];
+    assert.equal(classifyFailure(bV, uV, lV, [1, 2], mkP(0, 3, 0, ROLE.SLAB)).mode, 'V_FRAME');
+
+    const bZ = { cx: 0, cz: 0, minX: -30, maxX: 30, minZ: -4, maxZ: 4, minY: 0, top: 6, kind: 'bridge', pieces: [] };
+    const uZ = [-18, -6, 6, 18].map((x) => mkP(x, 3, 0, ROLE.SLAB, { hx: 5 }));
+    assert.equal(classifyFailure(bZ, uZ, [], [], uZ[0]).mode, 'ZIPPER');
+
+    const bD = { cx: 0, cz: 0, minX: -4, maxX: 4, minZ: -4, maxZ: 4, minY: 0, top: 36, kind: 'building', pieces: [mkP(-3, 1, 0, ROLE.COLUMN, { root: true, rootGroup: 1 })] };
+    const uD = [mkP(1, 10, 0, ROLE.BEARING_WALL, { hx: 4, hy: 12, hz: 4 })];
+    assert.equal(classifyFailure(bD, uD, [mkP(-3, 1, 0, ROLE.COLUMN, { roots: [1] })], [1], mkP(3, 1, 0, ROLE.COLUMN, { floor: 0 })).mode, 'DOMINO');
+
+    const braced = mkP(0, 6, 0, ROLE.FRAME, { roots: [1], prevRootsKey: '1', prevHops: 2, hops: 5 });
+    const bI = { cx: 0, cz: 0, minX: -8, maxX: 8, minZ: -8, maxZ: 8, minY: 0, top: 12, kind: 'building', pieces: [braced] };
+    assert.equal(classifyFailure(bI, [], [], [], mkP(0, 3, 0, ROLE.FRAME, { isBrace: true })).mode, 'INSTABILITY');
+
+    assert.equal(classifyFailure(bV, [uV[0]], lV, [1, 2], mkP(0, 3, 0, ROLE.COLUMN, { cleanCut: true })).mode, 'SECTION');
+  });
+
+  await test('v5 cascade depth cap: b.gen never exceeds MAX_GEN (3)', () => {
+    fullReset();
+    const twinA = W.buildings.find((q) => q.contractTag === 'match_a');
+    for (const tag of ['east_prop', 'south', 'west', 'east', 'north', 'core']) {
+      for (const p of twinA.pieces.filter((q) => q.floor === 0 && q.rootTag === tag && q.state === 0)) {
+        removePieceDirect(p, { src: 'hammer' });
+      }
+      collapse(twinA, { immediate: true });
+    }
+    assert.ok(twinA.gen <= STRUCT_CFG.MAX_GEN, `gen ${twinA.gen} exceeded cap ${STRUCT_CFG.MAX_GEN}`);
+    assert.equal(twinA.gen, STRUCT_CFG.MAX_GEN);
+  });
+
+  await test('v5 M6: thermal 100 ms raw-dt engine, 4 stages, spalling, ratchet, cooling, extinguisher & 24 cap', () => {
+    // 1. Monotone non-increasing curves
+    for (const mat of ['CONCRETE', 'STEEL', 'MASONRY'] as const) {
+      const pts = THERMAL_CURVES[mat];
+      for (let i = 1; i < pts.length; i++) {
+        assert.ok(pts[i][1] <= pts[i - 1][1], `${mat} curve must be monotone non-increasing`);
+      }
+    }
+    fullReset();
+    // 2. Underwater rejection
+    const flats = W.buildings.find((q) => q.contractTag === 'two_charges');
+    const col = flats.pieces.find((q) => q.floor === 0 && q.role === ROLE.COLUMN);
+    assert.equal(ignitePiece({ ...col, cy: 0.05 }, 'incendiary'), null, 'no fire underwater');
+
+    // 3. Tab-return clamp: 10 s rawDt executes max 5 thermal ticks (0.50 s)
+    assert.equal(updateThermal(10.0), 5, 'thermal catch-up must clamp to 0.50 s (5 ticks)');
+
+    // 4. Heat concrete column through all 4 stages & verify spalling + monotonic cond ratchet
+    ignitePiece(col, 'incendiary', 100, 30);
+    const seenStages = new Set<number>();
+    for (let i = 0; i < 42; i++) { updateThermal(0.1); seenStages.add(thermalStage(col.temp)); }
+    assert.ok(seenStages.has(1) && seenStages.has(2) && seenStages.has(3), `expected stages 1-3, got ${[...seenStages]}`);
+    assert.ok(getThermalStats().spallChips > 0, 'concrete must emit spalling chips in stage 2');
+    const condBeforeExt = col.cond;
+    const spallBeforeExt = col.spall;
+    const tempBeforeExt = col.temp;
+    assert.ok(condBeforeExt < 0.75, `expected weakened cond < 0.75, got ${condBeforeExt}`);
+
+    // 5. Extinguisher removes heat & emitter, restores ZERO condition or spalling
+    const ext = extinguish(col.cx, col.cy, col.cz, 12, 220);
+    assert.equal(ext.quenched, 1);
+    assert.ok(col.temp < tempBeforeExt - 150, 'extinguisher must lower temperature');
+    assert.equal(col.cond, condBeforeExt, 'extinguisher must restore ZERO condition');
+    assert.equal(col.spall, spallBeforeExt, 'extinguisher must restore ZERO spalling');
+
+    // 6. Unheated cooling at 8.0 C/s while condition remains locked
+    const tCool0 = col.temp;
+    for (let i = 0; i < 10; i++) updateThermal(0.1); // 1.0 s -> -8.0 C
+    assert.ok(Math.abs((tCool0 - col.temp) - 8.0) < 0.05, `expected 8.0 C/s cooling, dropped ${tCool0 - col.temp}`);
+    assert.equal(col.cond, condBeforeExt, 'cooling must NEVER heal condition');
+
+    // 7. Re-ignite all the way to stage 4 thermal failure
+    ignitePiece(col, 'incendiary', 160, 30);
+    for (let i = 0; i < 60 && col.state === 0; i++) updateThermal(0.1);
+    assert.equal(col.state, 1, 'stage 4 concrete must structurally fail and release');
+
+    // 8. 24-emitter hard cap consumes OLDEST emitter
+    fullReset();
+    const candidates = flats.pieces.filter((q) => q.state === 0 && q.cy >= 0.5).slice(0, 30);
+    const ids: number[] = [];
+    for (const pc of candidates) { const em = ignitePiece(pc, 'incendiary', 10, 30); ids.push(em.id); }
+    const live = getThermalEmitters();
+    assert.equal(live.length, 24, 'emitter pool must hard-cap at 24');
+    assert.equal(live[0].id, ids[6], 'oldest 6 emitters must be consumed on overflow');
+  });
+
+  await test('v5 M7: contracts 1 (Two Charges), 2 (Direction), 3 (Pancake) & 10 (The Match) validate accurately', () => {
+    // Contract 1: THE TWO CHARGES (passes w/ 2 charges, fails w/ 3)
+    fullReset();
+    challenges.start('v5_c1_two_charges', 0);
+    const flats = W.buildings.find((q) => q.contractTag === 'two_charges');
+    bus.emit('weapon', { id: 'c4' }); bus.emit('weapon', { id: 'c4' });
+    for (const p of flats.pieces.filter((q) => q.floor === 0 && q.role === ROLE.COLUMN)) removePieceDirect(p, { src: 'c4' });
+    stepFrames(90);
+    challenges.update(0.1, 0);
+    assert.equal(challenges.status, 'won', '2 charges dropping 5 storeys straight down must win THE TWO CHARGES');
+    // Verify 3 charges fails
+    challenges.start('v5_c1_two_charges', 0);
+    bus.emit('weapon', { id: 'c4' }); bus.emit('weapon', { id: 'c4' }); bus.emit('weapon', { id: 'c4' });
+    challenges.update(0.1, 0);
+    assert.equal(challenges.status, 'running', '3 charges must NOT satisfy <=2 charge budget');
+    challenges.stop();
+
+    // Contract 2: THE DIRECTION (drop Harbour Annex south, away from Meridian School)
+    fullReset();
+    challenges.start('v5_c2_direction', 0);
+    const annex = W.buildings.find((q) => q.contractTag === 'direction');
+    for (const p of annex.pieces.filter((q) => q.floor === 0 && q.rootTag === 'south')) removePieceDirect(p, { src: 'shaped' });
+    stepFrames(120);
+    challenges.update(0.1, 0);
+    assert.equal(challenges.status, 'won', 'dropping Harbour Annex south away from school must win THE DIRECTION');
+    challenges.stop();
+
+    // Contract 3: THE PANCAKE
+    fullReset();
+    challenges.start('v5_c3_pancake', 0);
+    const fl3 = W.buildings.find((q) => q.contractTag === 'two_charges');
+    for (const p of fl3.pieces.filter((q) => q.floor === 0 && q.role === ROLE.COLUMN)) removePieceDirect(p, { src: 'c4' });
+    stepFrames(90);
+    challenges.update(0.1, 0);
+    assert.equal(challenges.status, 'won', 'straight-down 5-storey PANCAKE must win THE PANCAKE');
+    challenges.stop();
+
+    // Contract 10: THE MATCH (identical Twin Towers, 1 tool, 2 distinct modes)
+    fullReset();
+    challenges.start('v5_c10_the_match', 0);
+    bus.emit('weapon', { id: 'hammer' });
+    const tA = W.buildings.find((q) => q.contractTag === 'match_a');
+    const tB = W.buildings.find((q) => q.contractTag === 'match_b');
+    for (const p of tA.pieces.filter((q) => q.floor === 0 && q.rootTag === 'south')) removePieceDirect(p, { src: 'hammer' });
+    collapse(tA);
+    for (const p of tB.pieces.filter((q) => q.floor === 0 && q.root && q.role === ROLE.COLUMN)) removePieceDirect(p, { src: 'hammer' });
+    collapse(tB);
+    challenges.update(0.1, 0);
+    assert.equal(challenges.status, 'won', 'distinct modes on Twin Towers with same tool must win THE MATCH');
+    challenges.stop();
+  });
+
+  await test('v5 M8: prediction ghost is lossless, cladding removal is no-op, after-reports <= 60 chars', () => {
+    fullReset();
+    const twinA = W.buildings.find((q) => q.contractTag === 'match_a');
+    const prop = twinA.pieces.find((q) => q.rootTag === 'east_prop');
+    const rootsBefore = twinA.pieces.map((p) => p.roots.join(','));
+    const pred = predictRemoval(twinA, prop);
+    assert.equal(pred.mode, 'CANTILEVER');
+    assert.equal(pred.wouldFall.length, 1);
+    assert.equal(prop.state, 0);
+    assert.equal(prop.moved, false);
+    assert.deepEqual(twinA.pieces.map((p) => p.roots.join(',')), rootsBefore, 'predictRemoval must restore exact roots');
+
+    // Cladding no-op check
+    const annex = W.buildings.find((q) => q.contractTag === 'direction');
+    const clad = annex.pieces.find((q) => q.cladding);
+    const nBefore = annex.standing;
+    removePieceDirect(clad, { src: 'hammer' });
+    collapse(annex);
+    assert.equal(annex.standing, nBefore - 1, 'removing cladding must not drop any structural piece');
+    assert.equal(W.lastReport, 'Cladding removed - no structural effect.');
+
+    // All 9 mode after-reports <= 60 chars, factual, no exclamation marks
+    for (const m of ALL_MODES) {
+      const line = formatAfterReport(m, { role: ROLE.BEARING_WALL, floor: 2 });
+      assert.ok(line.length <= 60, `report too long (${line.length}): ${line}`);
+      assert.equal(line.includes('!'), false, `report must not exclaim: ${line}`);
+    }
+  });
+
+  await test('v5 M8: cutaway restores exact RGB, hesitation is non-nesting, error ring caps at 3', () => {
+    fullReset();
+    const annex = W.buildings.find((q) => q.contractTag === 'direction');
+    const pc = annex.pieces[0];
+    const c0 = new THREE.Color(), c1 = new THREE.Color(), c2 = new THREE.Color();
+    pc.mesh.getColorAt(pc.inst, c0);
+    setCutaway(true);
+    pc.mesh.getColorAt(pc.inst, c1);
+    assert.ok(Math.abs(c0.r - c1.r) + Math.abs(c0.g - c1.g) + Math.abs(c0.b - c1.b) > 0.05, 'cutaway must swap piece colour');
+    setCutaway(false);
+    pc.mesh.getColorAt(pc.inst, c2);
+    assert.ok(Math.abs(c0.r - c2.r) < 1e-5 && Math.abs(c0.g - c2.g) < 1e-5 && Math.abs(c0.b - c2.b) < 1e-5, 'cutaway release must restore exact RGB');
+
+    // Non-nesting 200 ms hesitation clock
+    resetHesitation();
+    assert.equal(triggerHesitation(), true);
+    assert.equal(triggerHesitation(), false, 'hesitation must never nest overlapping time scales');
+    assert.equal(updateHesitation(0.10), 0.85);
+    assert.equal(updateHesitation(0.10), 0.85);
+    const mid = updateHesitation(0.10);
+    assert.ok(mid > 0.90 && mid < 0.95, `expected linear ramp midpoint ~0.925, got ${mid}`);
+    assert.equal(updateHesitation(0.10), 1.0);
+    updateHesitation(0.01);
+    assert.equal(HESITATION.active, false);
+
+    // Error ring + guardedTick
+    clearErrorRing();
+    fault('e1', 'a'); fault('e2', 'b'); fault('e3', 'c'); fault('e4', 'd');
+    assert.equal(ERRORS.length, 3);
+    assert.ok(ERRORS[0].includes('e2') && ERRORS[2].includes('e4'));
+    resetGuardedSystems();
+    let calls = 0;
+    guardedTick('bad_sys', () => { calls++; throw new Error('boom'); });
+    guardedTick('bad_sys', () => { calls++; });
+    assert.equal(calls, 1, 'guardedTick must isolate throwing subsystem after first fault');
+    clearErrorRing();
+    resetGuardedSystems();
+  });
+
+  await test('v5 M8: audio enforces anti-click laws & exposes mass voice, creak, quietAfter, spallPop', () => {
+    const src = fs.readFileSync(new URL('../src/game/audio.ts', import.meta.url), 'utf8');
+    assert.equal(/exponentialRampToValueAtTime\s*\(\s*0\s*,/.test(src), false, 'never exponentialRamp to 0');
+    assert.equal(typeof audio.creak, 'function');
+    assert.equal(typeof audio.quietAfter, 'function');
+    assert.equal(typeof audio.spallPop, 'function');
+    assert.ok(src.includes('massOsc') && src.includes('38 + 26 * norm'));
   });
 
   console.log(`\nALL ${passed} TESTS PASSED`);

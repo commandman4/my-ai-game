@@ -1,0 +1,13 @@
+EVIDENCE/M0.txt - Pre-flight, Build, Audit & M1 Role Counts
+Timestamp: 2026-12-07T05:43:52.849Z
+Environment: Node v22.22.3 (no Chromium/Playwright in sandbox)
+P1 Override: human selected integrate_into_v3 (single canonical bundle dist/index.html)
+Bundle size bytes: 5400778
+External runtime <script/link/img> tags: 0
+Buildings: 1367 | Pieces: 17089
+Audit initial window offenders: 0
+Audit full promoteAll offenders: 0
+Role totals (M1): COLUMN=985 | BEARING_WALL=8863 | SLAB=5623 | CORE=166 | FRAME=1452
+Role sum == piececount: true (mismatches=0)
+Instruments wired: F1 perf line (med60 fps + last tick ms), F2 structure HUD, always-on error ring (cap 3)
+Status: PASS (MEASURED in headless Node)

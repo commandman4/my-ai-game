@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { MATERIALS, WORLD } from './config';
 import { addBuilding, addPiece } from './pieces';
 import { genRng } from './core';
+import { ROLE } from './structure';
 
 const ri = (a: number, b: number) => Math.floor(a + genRng() * (b - a + 1));
 export const rg = (a: number, b: number) => a + genRng() * (b - a);
@@ -405,5 +406,148 @@ export function makePowerStation(district: string, x: number, z: number) {
   addPiece(b, 0, x + 14, 5, z, 10, 5, 10, 'steel', 0x626b75, { floor: 0, tough: 120, root: true, conductive: true });
   addPiece(b, 1, x - 18, 20, z - 6, 3.2, 8, 3.2, 'steel', 0xc4553a, { floor: 1, tough: 90, root: false, conductive: true });
   addPiece(b, 1, x - 10, 20, z - 6, 3.2, 8, 3.2, 'steel', 0xdedbd2, { floor: 1, tough: 90, root: false, conductive: true });
+  return b;
+}
+
+// ============================================================================
+// v5.0 SIGNATURE STRUCTURAL PROVING ARCHETYPES (explicit 5 roles + rootTags,
+// flush 0.00 m seams -> 0 geometry audit offenders)
+// ============================================================================
+
+export function makeBrickLoadBearing(district: string, x: number, z: number, floors = 5, name = 'Harbour Annex', extra: any = {}) {
+  const b = addBuilding({ name, district, kind: 'building', L: 1, value: floors * 950000, cx: x, cz: z, alwaysLod0: true, extra: { archetype: 'brick_bearing', ...extra } });
+  const wallH = 2.75, slabT = 0.45, fh = wallH + slabT;
+  const wallCol = 0xb5603f, slabCol = 0xa9a59b;
+  for (let f = 0; f < floors; f++) {
+    const y0 = f * fh;
+    const wy = y0 + wallH * 0.5;
+    const sy = y0 + wallH + slabT * 0.5;
+    for (let sx = -1; sx <= 1; sx++) {
+      const px = x + sx * 6.0;
+      addPiece(b, 0, px, wy, z - 5.5, 3.0, wallH * 0.5, 0.5, 'brick', wallCol, {
+        floor: f, style: 2, tough: 44, root: f === 0, role: ROLE.BEARING_WALL, rootTag: 'north',
+      });
+      addPiece(b, 0, px, wy, z + 5.5, 3.0, wallH * 0.5, 0.5, 'brick', wallCol, {
+        floor: f, style: 2, tough: 44, root: f === 0, role: ROLE.BEARING_WALL, rootTag: 'south',
+      });
+      for (let sz = -1; sz <= 1; sz++) {
+        addPiece(b, 0, px, sy, z + sz * 4.0, 3.0, slabT * 0.5, 2.0, 'concrete', slabCol, {
+          floor: f, style: 0, tough: 60, root: false, role: ROLE.SLAB,
+        });
+      }
+    }
+  }
+  // Two non-structural decorative exterior cladding strips (removing prints zero-effect report)
+  addPiece(b, 0, x - 9.25, wallH * 0.5, z, 0.25, wallH * 0.5, 2.0, 'brick', 0xc98a6b, {
+    floor: 0, tough: 24, root: true, cladding: true, role: ROLE.BEARING_WALL, rootTag: 'clad_w',
+  });
+  addPiece(b, 0, x + 9.25, wallH * 0.5, z, 0.25, wallH * 0.5, 2.0, 'brick', 0xc98a6b, {
+    floor: 0, tough: 24, root: true, cladding: true, role: ROLE.BEARING_WALL, rootTag: 'clad_e',
+  });
+  return b;
+}
+
+export function makeSoftStoryApartment(district: string, x: number, z: number, floors = 5, name = 'Soft-Story Flats', extra: any = {}) {
+  const b = addBuilding({ name, district, kind: 'building', L: 1, value: floors * 1100000, cx: x, cz: z, alwaysLod0: true, extra: { archetype: 'soft_story', ...extra } });
+  const wallH = 2.75, slabT = 0.45, fh = wallH + slabT;
+  for (let f = 0; f < floors; f++) {
+    const y0 = f * fh;
+    const wy = y0 + wallH * 0.5;
+    const sy = y0 + wallH + slabT * 0.5;
+    if (f === 0) {
+      // Open soft-story ground floor: 4 slender concrete columns
+      const cols: [number, number, string][] = [
+        [-6.0, -4.4, 'north'], [6.0, -4.4, 'north'],
+        [-6.0,  4.4, 'south'], [6.0,  4.4, 'south'],
+      ];
+      for (const [dx, dz, tag] of cols) {
+        addPiece(b, 0, x + dx, wy, z + dz, 0.8, wallH * 0.5, 0.8, 'concrete', 0xb8b3a8, {
+          floor: 0, tough: 52, root: true, role: ROLE.COLUMN, rootTag: tag, kind: 'column',
+        });
+      }
+      // Two non-structural facade cladding panels
+      addPiece(b, 0, x - 8.25, wy, z, 0.25, wallH * 0.5, 2.2, 'glass', 0x7fb3cc, {
+        floor: 0, tough: 18, root: true, cladding: true, role: ROLE.BEARING_WALL, rootTag: 'clad_w',
+      });
+      addPiece(b, 0, x + 8.25, wy, z, 0.25, wallH * 0.5, 2.2, 'glass', 0x7fb3cc, {
+        floor: 0, tough: 18, root: true, cladding: true, role: ROLE.BEARING_WALL, rootTag: 'clad_e',
+      });
+    } else {
+      // Stiff upper residential walls
+      for (const sx of [-4.0, 4.0]) {
+        addPiece(b, 0, x + sx, wy, z - 5.4, 4.0, wallH * 0.5, 0.6, 'concrete', 0xc9c3b6, {
+          floor: f, style: 2, tough: 70, root: false, role: ROLE.BEARING_WALL,
+        });
+        addPiece(b, 0, x + sx, wy, z + 5.4, 4.0, wallH * 0.5, 0.6, 'concrete', 0xc9c3b6, {
+          floor: f, style: 2, tough: 70, root: false, role: ROLE.BEARING_WALL,
+        });
+      }
+    }
+    // 2 x 3 flush floor slabs (zero overlap, 0.00 m seams)
+    for (const sx of [-4.0, 4.0]) {
+      for (const sz of [-4.0, 0.0, 4.0]) {
+        addPiece(b, 0, x + sx, sy, z + sz, 4.0, slabT * 0.5, 2.0, 'concrete', 0x9b978e, {
+          floor: f, style: 0, tough: 68, root: false, role: ROLE.SLAB,
+        });
+      }
+    }
+  }
+  return b;
+}
+
+export function makeCoredTower(district: string, x: number, z: number, floors = 6, name = 'Twin Tower', extra: any = {}) {
+  const b = addBuilding({ name, district, kind: 'building', L: 0, value: floors * 1800000, cx: x, cz: z, alwaysLod0: true, extra: { archetype: 'cored_tower', ...extra } });
+  const wallH = 2.75, slabT = 0.45, fh = wallH + slabT;
+  for (let f = 0; f < floors; f++) {
+    const y0 = f * fh;
+    const wy = y0 + wallH * 0.5;
+    const sy = y0 + wallH + slabT * 0.5;
+    // Central stability core shaft
+    addPiece(b, 0, x, wy, z, 2.0, wallH * 0.5, 2.0, 'concrete', 0x8f969e, {
+      floor: f, tough: 96, root: f === 0, role: ROLE.CORE, rootTag: 'core', kind: 'core',
+    });
+    // 6 perimeter structural columns (north pair, south pair, west mid, east mid)
+    const cols: [number, number, string][] = [
+      [-6.0, -5.5, 'north'], [6.0, -5.5, 'north'],
+      [-6.0,  5.5, 'south'], [6.0,  5.5, 'south'],
+      [-5.5,  0.0, 'west'],  [5.5,  0.0, 'east'],
+    ];
+    for (const [dx, dz, tag] of cols) {
+      addPiece(b, 0, x + dx, wy, z + dz, 0.85, wallH * 0.5, 0.85, 'steel', 0x626b75, {
+        floor: f, tough: 72, root: f === 0, role: ROLE.COLUMN, rootTag: tag, kind: 'column', conductive: true,
+      });
+    }
+    // 5 exact non-overlapping floor slab regions partitioning [-9, 9] x [-9, 9]
+    addPiece(b, 0, x, sy, z, 2.0, slabT * 0.5, 2.0, 'concrete', 0xb6bec6, { floor: f, tough: 80, root: false, role: ROLE.SLAB });
+    addPiece(b, 0, x, sy, z - 5.5, 9.0, slabT * 0.5, 3.5, 'concrete', 0xadb5bd, { floor: f, tough: 66, root: false, role: ROLE.SLAB });
+    addPiece(b, 0, x, sy, z + 5.5, 9.0, slabT * 0.5, 3.5, 'concrete', 0xadb5bd, { floor: f, tough: 66, root: false, role: ROLE.SLAB });
+    addPiece(b, 0, x - 5.5, sy, z, 3.5, slabT * 0.5, 2.0, 'concrete', 0xadb5bd, { floor: f, tough: 66, root: false, role: ROLE.SLAB });
+    addPiece(b, 0, x + 5.5, sy, z, 3.5, slabT * 0.5, 2.0, 'concrete', 0xadb5bd, { floor: f, tough: 66, root: false, role: ROLE.SLAB });
+  }
+  // Elevated east cantilever overhang canopy on floor 1 (knock out prop column -> CANTILEVER 1.25 s droop!)
+  const canopyBottom = fh + wallH; // 5.95 m
+  addPiece(b, 0, x + 12.2, canopyBottom * 0.5, z, 0.35, canopyBottom * 0.5, 0.35, 'steel', 0x4c545e, {
+    floor: 0, tough: 38, root: true, role: ROLE.FRAME, rootTag: 'east_prop', kind: 'column',
+  });
+  addPiece(b, 0, x + 11.25, canopyBottom + slabT * 0.5, z, 2.25, slabT * 0.5, 2.0, 'concrete', 0xd6d1c4, {
+    floor: 1, tough: 54, root: false, role: ROLE.SLAB, isCantilever: true,
+  });
+  return b;
+}
+
+export function makeSchoolBuilding(district: string, x: number, z: number, name = 'Meridian School') {
+  const b = addBuilding({ name, district, kind: 'building', L: 2, value: 3200000, cx: x, cz: z, alwaysLod0: true, extra: { isSchool: true, archetype: 'school' } });
+  const fh = 3.2;
+  for (let f = 0; f < 2; f++) {
+    addPiece(b, 0, x - 5, f * fh + fh * 0.5, z, 5.0, fh * 0.5, 5.0, 'brick', 0xc97b55, {
+      floor: f, style: 2, tough: 58, root: f === 0, role: ROLE.BEARING_WALL, rootTag: 'west',
+    });
+    addPiece(b, 0, x + 5, f * fh + fh * 0.5, z, 5.0, fh * 0.5, 5.0, 'brick', 0xc97b55, {
+      floor: f, style: 2, tough: 58, root: f === 0, role: ROLE.BEARING_WALL, rootTag: 'east',
+    });
+  }
+  addPiece(b, 0, x, 2 * fh + 0.35, z, 10.0, 0.35, 5.0, 'concrete', 0xe2dcd0, {
+    floor: 2, tough: 50, root: false, role: ROLE.SLAB,
+  });
   return b;
 }
