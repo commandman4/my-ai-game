@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { CAMERA, WORLD } from './config';
 import { G, clamp, lerp } from './core';
 import { fx } from './fx';
+import { settleCamera } from './v6';
 
 const LIM = WORLD.bounds + 30;
 const _tmpPt = new THREE.Vector3();
@@ -97,9 +98,13 @@ export class GodCamera {
     const targetFov = clamp(dfov + speedBoost + blastFov, 18, 84);
     this.curPos.lerp(dpos, kk); this.curLook.lerp(dlook, kk); this.fov = lerp(this.fov, targetFov, 1 - Math.exp(-6 * dt));
     fx.shakeOffset(this.shake);
+    // R3: Mass-driven settle camera spring (raw dt, sqrt(mass), 2.0-5.5 Hz, zeta=0.85, 80-140 ms latency)
+    const sScale = (G.settings?.shake ?? 1) * (G.settings?.reducedMotion ? 0.2 : 1);
+    const settle = settleCamera.step(dt, sScale);
+    this.shake.add(settle);
     const c = this.camera;
     c.position.copy(this.curPos).add(this.shake);
-    c.lookAt(this.curLook.x + this.shake.x * 0.3, this.curLook.y + this.shake.y * 0.3, this.curLook.z + this.shake.z * 0.3);
+    c.lookAt(this.curLook.x + this.shake.x * 0.3, this.curLook.y + this.shake.y * 0.45, this.curLook.z + this.shake.z * 0.3);
     if (Math.abs(c.fov - this.fov) > 0.01) { c.fov = this.fov; c.updateProjectionMatrix(); }
     G.focus = this.mode === 'god' ? this.target : this.curLook;
     G.camDist = this.mode === 'god' ? this.dist : 40;

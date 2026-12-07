@@ -1306,6 +1306,264 @@ function stepFrames(n: number, dt = 1 / 60) {
     assert.equal(col.state, 1, 'shaped charge must detach targeted piece into dynamic Rapier body');
   });
 
+  // =========================================================================
+  // CITY BREAK v6.0 — THE WEIGHT AND THE LIGHT REGRESSION & GATE TESTS
+  // =========================================================================
+  await test('v6 Q1: real material densities, response params, canonical table & slab/col ratio >= 10:1 in Rapier', async () => {
+    const { CANONICAL_MASSES_KG, evaluateMassGateQ1 } = await import('../src/game/v6');
+    const { MATERIALS } = await import('../src/game/config');
+    assert.equal(MATERIALS.concrete.densityKg, 2400);
+    assert.equal(MATERIALS.brick.densityKg, 1900);
+    assert.equal(MATERIALS.steel.densityKg, 7850);
+    assert.equal(MATERIALS.glass.densityKg, 2500);
+    assert.equal(MATERIALS.wood.densityKg, 600);
+    assert.equal(MATERIALS.concrete.friction, 0.75);
+    assert.equal(MATERIALS.steel.acousticTailS, 1.80);
+    assert.ok(Math.abs(CANONICAL_MASSES_KG.column300 - 648) < 1e-6);
+    assert.ok(Math.abs(CANONICAL_MASSES_KG.slab6x5 - 14400) < 1e-6);
+    assert.ok(Math.abs(CANONICAL_MASSES_KG.glassPane - 67.5) < 1e-6);
+    assert.ok(Math.abs(CANONICAL_MASSES_KG.steelBeam - 2826) < 1e-6);
+
+    fullReset();
+    const proving = W.buildings.filter((b: any) => b.contractTag);
+    const q1 = evaluateMassGateQ1(proving);
+    assert.ok(q1.samples.length >= 2, `expected >= 2 framed proving buildings, got ${q1.samples.length}`);
+    assert.ok(q1.pass && q1.minRatio >= 10, `Q1 FAIL: minRatio=${q1.minRatio} ${JSON.stringify(q1.samples)}`);
+
+    // Verify inside LIVE Rapier solver dynamic body.mass() (slab body >= 10x column body)
+    const flats = W.buildings.find((b: any) => b.contractTag === 'two_charges');
+    const slab = flats.pieces.find((p: any) => p.role === ROLE.SLAB && p.mat === 'concrete');
+    const col = flats.pieces.find((p: any) => p.role === ROLE.COLUMN);
+    const { release } = await import('../src/game/pieces');
+    release(slab, 0, 0, 0, 0, 0, 0, true);
+    release(col, 0, 0, 0, 0, 0, 0, true);
+    const rapierRatio = slab.body.mass() / col.body.mass();
+    assert.ok(rapierRatio >= 10, `live Rapier slab/column body.mass() ratio must be >= 10, got ${rapierRatio.toFixed(2)}`);
+    assert.ok(Math.abs(phys.world.integrationParameters.normalizedAllowedLinearError - 0.005) < 1e-4, '5 mm penetration error');
+  });
+
+  await test('v6 Q5 (R1): single-writer RGBA structure buffer matches solver & GPU aStruct attributes', async () => {
+    const { structureBuffer } = await import('../src/game/v6');
+    const { syncStructureBuffer } = await import('../src/game/pieces');
+    fullReset();
+    const flats = W.buildings.find((b: any) => b.contractTag === 'two_charges');
+    const p = flats.pieces[0];
+    p.cond = 0.42;
+    p.dmg = 0.65;
+    syncStructureBuffer(true);
+    const px = structureBuffer.readPiece(p.id);
+    assert.equal(px.role, p.role);
+    assert.ok(Math.abs(px.cond - 0.42) < 1e-5);
+    assert.ok(Math.abs(px.damage - 0.65) < 1e-5);
+    assert.equal(px.hops, Math.min(255, p.hops));
+    const attr = p.shape === 1 ? W.cylStructAttr : W.boxStructAttr;
+    const io = p.inst * 4;
+    assert.ok(Math.abs(attr.array[io] - px.r) < 1e-6);
+    assert.ok(Math.abs(attr.array[io + 1] - px.g) < 1e-6);
+    assert.ok(Math.abs(attr.array[io + 2] - px.b) < 1e-6);
+    assert.ok(Math.abs(attr.array[io + 3] - px.a) < 1e-6);
+    // Role-tinted dust returns valid 24-bit RGB
+    const dc = structureBuffer.dustColorForPiece(p);
+    assert.ok(Number.isInteger(dc) && dc >= 0 && dc <= 0xffffff);
+  });
+
+  await test('v6 R2: 64x64 Heat Field DataTexture updates strictly every 200 ms & reflects active fires', async () => {
+    const { heatField, HEAT_FIELD_SIZE } = await import('../src/game/v6');
+    heatField.reset();
+    assert.equal(heatField.size, 64);
+    assert.equal(HEAT_FIELD_SIZE, 64);
+    assert.equal(heatField.data.length, 64 * 64 * 4);
+    const fakeEmitters = [{ x: 10, y: 2, z: -15, piece: { temp: 880 } }];
+    assert.equal(heatField.step(0.05, 0, 0, fakeEmitters), false, 'must skip update before 200 ms');
+    assert.equal(heatField.step(0.16, 0, 0, fakeEmitters), true, 'must update at >= 200 ms');
+    const near = heatField.sampleWorld(10, -15);
+    const far = heatField.sampleWorld(280, 280);
+    assert.ok(near.strength > 0.4 && near.r > near.b, `expected warm glow near fire, got ${JSON.stringify(near)}`);
+    assert.equal(far.strength, 0, 'far world point must have zero heat');
+    heatField.reset();
+    assert.equal(heatField.sampleWorld(10, -15).strength, 0);
+  });
+
+  await test('v6 R3: mass-driven SettleCamera uses sqrt(mass), falling Hz, 80-140 ms latency & zeta=0.85 overshoot', async () => {
+    const { SettleCamera } = await import('../src/game/v6');
+    const sc = new SettleCamera();
+    assert.equal(sc.dampingRatio, 0.85);
+    // Amplitude scales as sqrt(mass)
+    const a1 = SettleCamera.amplitudeForMass(1000);
+    const a4 = SettleCamera.amplitudeForMass(4000);
+    assert.ok(Math.abs(a4 / a1 - 2.0) < 1e-6, 'amplitude must scale as sqrt(mass)');
+    // Frequency falls as mass rises (5.5 -> 2.6 Hz)
+    assert.ok(SettleCamera.frequencyForMass(500) > SettleCamera.frequencyForMass(20000));
+    assert.ok(SettleCamera.frequencyForMass(20000) >= 2.0 && SettleCamera.frequencyForMass(500) <= 5.5);
+    // Latency between 80 and 140 ms
+    assert.ok(Math.abs(SettleCamera.latencyForDistance(0) - 0.08) < 1e-6);
+    assert.ok(Math.abs(SettleCamera.latencyForDistance(500) - 0.14) < 1e-6);
+    // Fires only after propagation latency, drops negative, overshoots once positive, settles near 0
+    sc.impact(14400, 0);
+    sc.step(0.04);
+    assert.equal(sc.pos.y, 0, 'must stay at 0 during 80 ms propagation latency');
+    let minY = 0, maxY = 0;
+    for (let i = 0; i < 180; i++) {
+      sc.step(1 / 60);
+      if (sc.pos.y < minY) minY = sc.pos.y;
+      if (sc.pos.y > maxY) maxY = sc.pos.y;
+    }
+    assert.ok(minY < -0.02, `expected downward settle drop, got minY=${minY}`);
+    assert.ok(maxY > 0 && maxY < Math.abs(minY) * 0.25, `zeta=0.85 should give small single overshoot: min=${minY} max=${maxY}`);
+    assert.ok(Math.abs(sc.pos.y) < 1e-3, 'must settle back to rest within 3 s');
+  });
+
+  await test('v6 C-17: 4-stage blackbody emissive ramp monotone with 0.7 Hz stage-4 pulse & <=0.2 cap', async () => {
+    const { blackbodyRGB, MAX_NON_FIRE_EMISSIVE } = await import('../src/game/v6');
+    assert.equal(MAX_NON_FIRE_EMISSIVE, 0.2);
+    assert.equal(blackbodyRGB(100, 0)[3], 0);
+    const e500 = blackbodyRGB(500, 0)[3];
+    const e700 = blackbodyRGB(700, 0)[3];
+    const e1100 = blackbodyRGB(1100, 0)[3];
+    assert.ok(e500 > 0.2 && e700 > e500 && e1100 > e700, 'blackbody emission must be strictly increasing');
+    // 0.7 Hz pulse active at stage 4 (>= 820 C), inactive at stage 2 (500 C)
+    assert.equal(blackbodyRGB(500, 0)[3], blackbodyRGB(500, 0.357)[3]);
+    assert.notEqual(blackbodyRGB(950, 0)[3], blackbodyRGB(950, 0.357)[3]);
+  });
+
+  await test('v6 C-19/C-20/C-23/C-24: boot checks, single CLOCK (zero THREE.Clock), layers & disposal ledger', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { verifyEngineConstants, formatBootBanner, CLOCK, LAYER_HIDDEN, setQueryHidden, disposalLedger } = await import('../src/game/v6');
+    const chk = verifyEngineConstants(phys.R.version(), 'MSAA-4x');
+    assert.ok(chk.ok && chk.missing.length === 0, `missing Three exports: ${chk.missing.join(',')}`);
+    assert.ok(formatBootBanner(chk).includes('PCFShadowMap:present'));
+    // C-20: clamp tab return to 0.1 s and verify ZERO deprecated new THREE.Clock() in src/game/
+    CLOCK.reset();
+    const dt = CLOCK.advance(5.0, 0.5);
+    assert.ok(Math.abs(CLOCK.raw - 0.1) < 1e-9 && Math.abs(dt - 0.05) < 1e-9);
+    const gameDir = path.resolve(process.cwd(), 'src/game');
+    for (const fn of fs.readdirSync(gameDir)) {
+      if (!fn.endsWith('.ts')) continue;
+      const src = fs.readFileSync(path.join(gameDir, fn), 'utf8').replace(/\/\/.*$/gm, '');
+      assert.ok(!src.includes('new THREE.Clock'), `deprecated THREE.Clock found in ${fn}`);
+    }
+    // C-23: layers
+    const obj = new THREE.Object3D();
+    setQueryHidden(obj, true);
+    assert.equal(obj.visible, false);
+    assert.equal(obj.layers.isEnabled(LAYER_HIDDEN), true);
+    setQueryHidden(obj, false);
+    assert.equal(obj.layers.isEnabled(0), true);
+    // C-24: disposal ledger tracks & frees
+    let freed = 0;
+    const dummy = { dispose() { freed++; } };
+    const before = disposalLedger.stats().live;
+    disposalLedger.track(dummy, 'test-dummy');
+    assert.equal(disposalLedger.stats().live, before + 1);
+    disposalLedger.release(dummy);
+    assert.equal(freed, 1);
+    assert.equal(disposalLedger.stats().live, before);
+  });
+
+  await test('v6 C-21/C-22: 2-axis dominance blend, Worley craze, F3-F8 debug views, dust clamp & OutputPass LAST', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { POST_CHAIN_ORDER } = await import('../src/game/v6');
+    assert.equal(POST_CHAIN_ORDER[POST_CHAIN_ORDER.length - 1], 'OutputPass');
+    const gameSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/game/game.ts'), 'utf8');
+    const iRender = gameSrc.indexOf('composer.addPass(new RenderPass');
+    const iBloom = gameSrc.indexOf('composer.addPass(game.bloom)');
+    const iGrade = gameSrc.indexOf('composer.addPass(game.post)');
+    const iOut = gameSrc.indexOf('composer.addPass(new OutputPass())');
+    assert.ok(iRender > 0 && iBloom > iRender && iGrade > iBloom && iOut > iGrade, 'OutputPass must be strictly LAST in 4-pass chain');
+
+    // Patch shader checks: 2-axis drop, Worley craze, blackbody, F3-F8 debug views, C-17 non-fire bounce cap <= 0.18
+    const shader: any = {
+      uniforms: {},
+      vertexShader: '#include <common>\n#include <begin_vertex>\n',
+      fragmentShader: '#include <common>\n#include <color_fragment>\n#include <roughnessmap_fragment>\n#include <emissivemap_fragment>\n#include <normal_fragment_maps>\n#include <opaque_fragment>\n',
+    };
+    W.boxMesh.material.onBeforeCompile(shader);
+    assert.ok(shader.fragmentShader.includes('if (an.x <= an.y && an.x <= an.z) tw.x = 0.0'), '2-axis dominance blend must zero weakest axis');
+    assert.ok(shader.fragmentShader.includes('cbWorleyEdge'), '1-octave Worley craze shader required');
+    assert.ok(shader.fragmentShader.includes('cbBlackbody'), '4-stage blackbody emissive required');
+    assert.ok(shader.fragmentShader.includes('dv == 6'), 'all 6 debug views (F3-F8) required');
+    assert.ok(shader.fragmentShader.includes('min(vec3(0.18)'), 'non-fire heat bounce capped < 0.2');
+
+    // Dust shader point-size clamp 1.5..40 px (medium default) & heat field sampling
+    assert.equal(fx.uniforms.uPointMin.value, 1.5);
+    assert.equal(fx.uniforms.uPointMax.value, 40.0);
+    assert.ok(fx.dustP.points.material.vertexShader.includes('clamp(rawPx, uPointMin, uPointMax)'));
+    assert.ok(fx.dustP.points.material.fragmentShader.includes('uHeatTex'));
+    // Dust opacity rises to peak at 300-600 ms (not frame 1)
+    fx.dustP.clear();
+    const slot = fx.dustP.cur;
+    fx.dustP.spawn(0, 5, 0, 0, 0, 0, 3.0, 2.0, 0.7, 0.7, 0.7, 0.6, 1.0, 0.5, 0, 0.45);
+    fx.dustP.update(0.05);
+    const aEarly = fx.dustP.col[slot * 4 + 3];
+    fx.dustP.update(0.40);
+    const aPeak = fx.dustP.col[slot * 4 + 3];
+    assert.ok(aPeak > aEarly * 3, `dust should ramp up to 300-600ms peak (early=${aEarly.toFixed(3)}, peak=${aPeak.toFixed(3)})`);
+  });
+
+  await test('v6 Part I 1.8 & III 3.5: mass-threshold hesitation & honest sag transform + collider sync', async () => {
+    const { triggerHesitation, resetHesitation, HESITATION } = await import('../src/game/structure');
+    const { applySagDeformation, syncStructureBuffer } = await import('../src/game/pieces');
+    resetHesitation();
+    assert.equal(triggerHesitation(1200), false, 'light pane/cladding (< 6000 kg) must earn zero hesitation');
+    assert.equal(triggerHesitation(14400), true, 'concrete slab (>= 6000 kg) must trigger hesitation');
+    assert.ok(HESITATION.holdDur >= 0.12 && HESITATION.holdDur <= 0.25, `holdDur out of range: ${HESITATION.holdDur}`);
+    assert.equal(triggerHesitation(40000), false, 'hesitation must never nest');
+    resetHesitation();
+
+    // Honest sag transform updates Rapier collider to match matrix when cond < 0.6
+    fullReset();
+    const flats = W.buildings.find((b: any) => b.contractTag === 'two_charges');
+    const p = flats.pieces.find((q: any) => q.state === 0 && !q.indestructible && q.collider);
+    const y0 = p.collider.translation().y;
+    p.cond = 0.2;
+    syncStructureBuffer(true);
+    applySagDeformation(p);
+    assert.equal(p._sagged, true);
+    const ySag = p.collider.translation().y;
+    assert.ok(ySag < y0, `sagged collider Y (${ySag}) must drop below rest Y (${y0})`);
+    fullReset();
+    assert.ok(Math.abs(p.collider.translation().y - y0) < 1e-5, 'reset must restore sagged collider');
+  });
+
+  await test('v6 B2/B4/C-18: delayed dust curtain, steel 1.8s acoustic tail & shadow texel snap', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { snapToShadowTexel } = await import('../src/game/v6');
+    fx.reset();
+    fx.dustCurtain(0, 1, 0, 0xb9b4aa, 6, 14000);
+    assert.equal(fx.curtains.length, 1);
+    const cam = new THREE.PerspectiveCamera(50, 1, 0.5, 2000);
+    fx.update(0.05, cam, 800);
+    assert.equal(fx.curtains.length, 1, 'curtain must remain delayed for 110-180 ms');
+    fx.update(0.20, cam, 800);
+    assert.equal(fx.curtains.length, 0, 'curtain must discharge after delay');
+    assert.ok(fx.dustP.alive >= 4, 'curtain must spawn dust particles');
+
+    const audioSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/game/audio.ts'), 'utf8');
+    assert.ok(audioSrc.includes('impactTail') && audioSrc.includes('const tail = 1.8'), 'steel 1.8 s ring tail required');
+
+    const s1 = snapToShadowTexel(12.34, -45.67, 40, 1024);
+    const step = 80 / 1024;
+    assert.ok(Math.abs(s1.x / step - Math.round(s1.x / step)) < 1e-6, 'shadow X must snap to texel grid');
+    assert.ok(Math.abs(s1.z / step - Math.round(s1.z / step)) < 1e-6, 'shadow Z must snap to texel grid');
+  });
+
+  await test('v6 Part X 10.3 & Part IX: 4 lighting setups (overcast default) & FrameStatsRing median/p99/>33ms', async () => {
+    const { LIGHTING_SETUPS } = await import('../src/game/atmosphere');
+    const { DEFAULT_SETTINGS } = await import('../src/game/config');
+    const { FrameStatsRing } = await import('../src/game/v6');
+    assert.deepEqual(Object.keys(LIGHTING_SETUPS).sort(), ['dusk', 'night', 'noon', 'overcast']);
+    assert.equal(DEFAULT_SETTINGS.tod, 'overcast');
+    const ring = new FrameStatsRing(600);
+    for (let i = 1; i <= 100; i++) ring.push(i === 100 ? 42 : i === 99 ? 35 : 10);
+    const sum = ring.summary(100);
+    assert.equal(sum.medianMs, 10);
+    assert.equal(sum.over33, 2);
+    assert.ok(sum.p99Ms >= 35);
+  });
+
   console.log(`\nALL ${passed} TESTS PASSED`);
   process.exit(0);
 })().catch((err) => {

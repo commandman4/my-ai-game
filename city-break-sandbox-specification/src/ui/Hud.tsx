@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { ui } from '../game/store';
 import { CATS, TOOLS, TOOL_BY_ID } from '../game/config';
+import { DEBUG_VIEWS } from '../game/v6';
 import { game } from '../game/game';
 
 export function useUI<T = any>(selector?: (s: any) => T): T {
@@ -101,13 +102,13 @@ export function TopBar() {
   const sessionVehicles = useUI((s) => s.sessionVehicles);
   const slowmo = useUI((s) => s.slowmo);
   const c4 = useUI((s) => s.c4);
-  const tod = useUI((s) => s.settings.tod || 'noon');
+  const tod = useUI((s) => s.settings.tod || 'overcast');
   const weather = useUI((s) => s.settings.weather || 'clear');
   const bridges = useUI((s) => s.bridgesIntact ?? 7);
   const respStage = useUI((s) => s.responderStage || 0);
   const snapshots = useUI((s) => s.snapshots || 0);
   const ch = useUI((s) => s.challenge);
-  const todLabel = tod === 'dawn' ? 'Dawn' : tod === 'dusk' ? 'Dusk' : 'Noon';
+  const todLabel = tod === 'overcast' ? 'Overcast' : tod === 'noon' ? 'Hard Sun' : tod === 'dusk' ? 'Low Sun' : tod === 'night' ? 'Night' : 'Dawn';
   const wxLabel = weather === 'storm' ? 'Storm' : weather === 'rain' ? 'Rain' : 'Clear';
   return (
     <>
@@ -123,7 +124,7 @@ export function TopBar() {
         <div className="flex gap-1.5 sm:gap-2 pointer-events-auto flex-wrap">
           <button className="hud-btn" onClick={() => game.reset()} title="Reset city (Backspace)">Reset</button>
           <button className={'hud-btn ' + (slowmo ? 'on' : '')} onClick={() => game.toggleSlow()} title="Slow motion (Z)">Slow-mo</button>
-          <button className="hud-btn" onClick={() => game.cycleTod()} title="Cycle Dawn / Noon / Dusk (V)">{todLabel}</button>
+          <button className="hud-btn" onClick={() => game.cycleTod()} title="Cycle Overcast / Hard Sun / Low Sun / Night (V)">{todLabel}</button>
           <button className={'hud-btn ' + (weather !== 'clear' ? 'on' : '')} onClick={() => game.cycleWeather()} title="Cycle Clear / Rain / Storm (U) — Rain boosts Tesla!">{wxLabel}</button>
           {c4 > 0 && <button className="hud-btn on" onClick={() => game.detonate()}>Detonate ({c4})</button>}
           {snapshots > 0 && <button className="hud-btn" onClick={() => game.selectTool('reverser')} title="Rewind last destruction snapshot">Undo ({snapshots})</button>}
@@ -209,6 +210,7 @@ export function Debug() {
   const showDebug = useUI((s) => s.showDebug);
   const showPerf = useUI((s) => s.showPerf);
   const showStruct = useUI((s) => s.showStruct);
+  const debugView = useUI((s) => s.debugView || 0);
   const cutaway = useUI((s) => s.cutaway);
   const afterReport = useUI((s) => s.afterReport);
   const structInfo = useUI((s) => s.structInfo);
@@ -218,11 +220,19 @@ export function Debug() {
   const locked = useUI((s) => !!s.spectacleLocked);
   const auditOn = useUI((s) => !!s.auditOn);
   const offenders = useUI((s) => s.auditOffenders || 0);
+  const dvInfo = debugView > 0 ? DEBUG_VIEWS[debugView] : null;
   return (
     <>
       {showPerf && (
         <div className="fixed left-2 top-[84px] z-30 bg-black/80 text-emerald-300 font-mono text-[11px] px-2.5 py-1 rounded border border-white/15 tabular-nums pointer-events-none">
-          med60 {(p.medFps ?? p.fps).toFixed(0)} fps | last {(p.lastTickMs ?? p.physMs).toFixed(2)} ms | awake {p.active}/1200 | fire {p.emitters ?? 0}/24 | heap {p.mem.toFixed(0)} MB
+          med {(p.ms ?? 16).toFixed(1)} ms ({(p.medFps ?? p.fps).toFixed(0)} fps) | p99 {(p.p99Ms ?? p.ms ?? 16).toFixed(1)} ms | &gt;33ms:{p.over33 ?? 0} | awake {p.active}/1200 | fire {p.emitters ?? 0}/24 | heap {p.mem.toFixed(0)} MB
+        </div>
+      )}
+      {dvInfo && (
+        <div className="fixed top-[50px] left-1/2 -translate-x-1/2 z-30 bg-black/85 border border-amber-400/50 rounded-lg px-3 py-1 text-[10px] font-mono tracking-wider flex items-center gap-2 pointer-events-auto">
+          <span className="text-amber-300 font-bold">{dvInfo.key} {dvInfo.name}</span>
+          <span className="text-slate-300 hidden sm:inline">{dvInfo.desc}</span>
+          <button className="text-slate-400 hover:text-white ml-1" onClick={() => game.setDebugView(debugView)} aria-label="Close debug view">[×]</button>
         </div>
       )}
       {showStruct && structInfo && (
@@ -238,11 +248,11 @@ export function Debug() {
       )}
       {showDebug && (
         <div className="fixed left-2 top-[224px] z-30 glass rounded-lg px-3 py-2 text-[11px] leading-tight tabular-nums pointer-events-none">
-          <div>fps {p.fps.toFixed(0)} · med60 {(p.medFps ?? p.fps).toFixed(0)} · {p.ms.toFixed(1)} ms · tier {p.tier}</div>
-          <div>bodies {p.bodies} · awake {p.active} · last {(p.lastTickMs ?? p.physMs).toFixed(2)} ms</div>
-          <div>lod0 {p.lod0 ?? 0}/{p.lodTotal ?? 0} · calls {p.calls} · tris {(p.tris / 1000).toFixed(0)}k</div>
+          <div>med {(p.ms ?? 16).toFixed(1)} ms · p99 {(p.p99Ms ?? p.ms ?? 16).toFixed(1)} ms · &gt;33ms:{p.over33 ?? 0} · tier {p.tier}</div>
+          <div>bodies {p.bodies} · awake {p.active} · phys {(p.lastTickMs ?? p.physMs).toFixed(2)} ms · shadow {p.shadowSize ?? 1024}{p.shadowFrozen ? ' (FROZEN)' : ''}</div>
+          <div>lod0 {p.lod0 ?? 0}/{p.lodTotal ?? 0} · calls {p.calls} · tris {(p.tris / 1000).toFixed(0)}k · gpuRes {p.liveRes ?? 0}</div>
           <div>particles {p.particles} · fire {p.emitters ?? 0}/24 · alert {resp}{locked ? ' (LOCKED)' : ''} · heap {p.mem.toFixed(0)} MB</div>
-          {auditOn && <div className="text-cyan-300">F4 audit: {offenders} offenders</div>}
+          {auditOn && <div className="text-cyan-300">Shift+F4 audit: {offenders} offenders</div>}
         </div>
       )}
       {cutaway && (

@@ -147,6 +147,45 @@ export const audio = {
     master.gain.exponentialRampToValueAtTime(Math.max(0.0001, base * 0.42), t + 0.08);
     master.gain.exponentialRampToValueAtTime(base, t + ms / 1000);
   },
+  // v6.0 Part I 1.4 & 1.6 B4: Material-specific acoustic decay tail (rate-limited <= 8/s, 5 anti-click laws)
+  // Concrete 0.4 s dull thud, masonry 0.3 s gritty knock, steel 1.8 s resonant ring, glass 0.2 s ping, timber 0.35 s knock
+  impactTail(matKey: string, massKg = 2000) {
+    if (!ctx || !audio.enabled || voices >= MAXV) return;
+    const t = ctx.currentTime;
+    if (!allowImpact(t)) return;
+    const norm = Math.min(1, Math.sqrt(Math.max(100, massKg) / 14000));
+    if (matKey === 'steel' || matKey === 'tank') {
+      // 1.8 s metallic resonant ring (two inharmonic partials)
+      const tail = 1.8;
+      voices++;
+      const f0 = (195 + Math.random() * 85) * (1.15 - norm * 0.35);
+      const o1 = ctx.createOscillator(); o1.type = 'triangle'; o1.frequency.setValueAtTime(f0, t);
+      const o2 = ctx.createOscillator(); o2.type = 'sine'; o2.frequency.setValueAtTime(f0 * 2.41, t);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(0.06 + norm * 0.12, t + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + tail);
+      o1.connect(g); o2.connect(g); g.connect(comp);
+      o1.start(t); o2.start(t); o1.stop(t + tail + 0.06); o2.stop(t + tail + 0.06);
+      releaseVoice(o1, 1, (tail + 0.2) * 1000);
+      return;
+    }
+    const tail = matKey === 'concrete' ? 0.40 : matKey === 'brick' ? 0.30 : matKey === 'wood' ? 0.35 : 0.20;
+    const freq = matKey === 'concrete' ? 110 : matKey === 'brick' ? 280 : matKey === 'wood' ? 420 : 2800;
+    const q = matKey === 'glass' ? 5.5 : 1.6;
+    voices++;
+    const src = ctx.createBufferSource(); src.buffer = noise;
+    const flt = ctx.createBiquadFilter(); flt.type = matKey === 'concrete' ? 'lowpass' : 'bandpass';
+    flt.frequency.setValueAtTime(freq * (0.9 + Math.random() * 0.25), t);
+    flt.Q.value = q;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.05 + norm * 0.14, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + tail);
+    src.connect(flt); flt.connect(g); g.connect(comp);
+    src.start(t); src.stop(t + tail + 0.06);
+    releaseVoice(src, 1, (tail + 0.2) * 1000);
+  },
   // Dry crisp thermal concrete spalling pop (rate-limited to 8/s)
   spallPop() {
     if (!ctx || !audio.enabled || voices >= MAXV) return;

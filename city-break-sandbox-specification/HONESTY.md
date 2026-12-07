@@ -1,6 +1,31 @@
 HONESTY.md - CLAIM TAXONOMY & UNVERIFIED ITEMS
 ==============================================
 
+Updated: 2026-12-07T18:10:00Z (v6.0 — The Weight and the Light)
+
+0. v6.0 MEASURED CLAIMS & OPEN GATES (Rule P5 — see EVIDENCE/V6_BENCH.txt)
+- TypeScript typecheck (tsc --noEmit): 0 errors (11/30 strict TS/TSX files incl. v6.ts).
+- Production bundle (vite build): dist/index.html = 5,660.99 kB (2,029.84 kB gzip), 71 modules.
+- Regression suite (npm test): 57/57 PASS (47 v3.0/v5.0/v5.1 + 10 v6.0 gate/mechanism tests).
+- Gate Q1 (mass ratio >= 10:1): PASS — Soft-Story Flats 34,560 / 1,385 kg = 24.94x
+  (live Rapier body.mass() = 31,894 / 1,319 kg = 24.17x), Twin Tower A/B 49.80x.
+  Before v6.0 this ratio was 2.0x on Soft-Story Flats and 0.6x (inverted) on Twin Tower A.
+- Gate Q5 (R1 single-writer RGBA structure buffer): PASS — 0 / 17,089 mismatches vs GPU aStruct.
+- Part IX 600-frame headless CPU protocol (10 collapses + fire, Node v22.22.3):
+  median = 2.681 ms | p99 = 13.734 ms | max = 26.302 ms | frames > 33 ms = 0.
+  3 heap readings (heapUsed): warm-up 80.54 MB | 3+ collapses 83.24 MB | 10 collapses 80.02 MB (-0.53 MB).
+- sim / sim:all / sim:resets -- 10: ALL PASS; exact entity parity on reset
+  (bodies=60, colliders=8669, scene=136, c2p=8604, c2v=60, dyn=0, awake=0).
+- C-19 boot constant check: Three r187 / Rapier 0.21.0 — all 12 required exports PRESENT.
+- EXPLICITLY OPEN (NOT MEASURED — no Chromium/Playwright/GPU driver in sandbox):
+  * Gate Q2 GPU / real browser frame time (medium & high tiers at 1280x720 / 1920x1080)
+  * Gate Q3 pause test (human aesthetic/readability judgement on paused mid-collapse frame)
+  * Gate Q4 five-shot test (human judgement across Overcast, Hard Sun, Low Sun, Night, Cutaway)
+  * Live WebGL2 GLSL shader compilation of the patched onBeforeCompile + Dust + Grade shaders
+  * Live Web Audio ear check (incl. 1.8 s steel impactTail ring)
+  * Prior v5.0 human gates G3, G4, G5.
+
+--- Prior v5.0 snapshot (retained for provenance) ---
 Date: 2026-12-07T05:44:44Z
 
 1. MEASURED CLAIMS (backed by named tool output in EVIDENCE/ or test logs)

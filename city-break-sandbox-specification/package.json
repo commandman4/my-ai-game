@@ -1,7 +1,7 @@
 {
   "name": "city-break-port-meridian",
   "private": true,
-  "version": "5.1.0",
+  "version": "6.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,7 +11,8 @@
     "test": "tsx scripts/test.ts",
     "sim": "tsx scripts/sim.ts",
     "sim:all": "tsx scripts/sim2.ts",
-    "sim:resets": "tsx scripts/resets.ts"
+    "sim:resets": "tsx scripts/resets.ts",
+    "bench:v6": "tsx scripts/v6_bench.ts"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.21.0",

@@ -129,21 +129,35 @@ export function guardedTick(name: string, fn: () => void) {
 }
 export function resetGuardedSystems() { _deadSys.clear(); }
 
-// ---- 200 ms Collapse Hesitation Clock (runs strictly on raw clamped dt, never nested) ----
+// ---- v5.0 + v6.0 Generalised Collapse Hesitation Clock (raw clamped dt only, never nested) ----
+// When massKg is omitted, uses the canonical 200 ms hold. When massKg is passed:
+// below 6,000 kg earns nothing; above 6,000 kg scales linearly from 120 ms to 250 ms.
 export const HESITATION = {
   scale: 1.0,
   holdT: 0,
+  holdDur: STRUCT_CFG.TIME_HOLD as number,
   rampT: STRUCT_CFG.TIME_RAMP as number,
   active: false,
   triggers: 0,
+  lastMassKg: 0,
 };
 
-export function triggerHesitation() {
+export function triggerHesitation(massKg?: number) {
   // Never nest overlapping time scales (V6 6.7 rule 2)
   if (HESITATION.active) return false;
+  let holdDur: number = STRUCT_CFG.TIME_HOLD;
+  if (typeof massKg === 'number' && Number.isFinite(massKg)) {
+    if (massKg < 6000) return false; // below threshold (cladding / single pane) earns zero hesitation
+    const t = Math.max(0, Math.min(1, (massKg - 6000) / 80000));
+    holdDur = 0.12 + 0.13 * t; // 120 ms .. 250 ms
+    HESITATION.lastMassKg = massKg;
+  } else {
+    HESITATION.lastMassKg = 0;
+  }
   HESITATION.active = true;
   HESITATION.scale = STRUCT_CFG.TIME_HOLD_SCALE;
   HESITATION.holdT = 0;
+  HESITATION.holdDur = holdDur;
   HESITATION.rampT = -1;
   HESITATION.triggers++;
   return true;
@@ -155,7 +169,7 @@ export function updateHesitation(rawDt: number): number {
   if (HESITATION.rampT < 0) {
     HESITATION.holdT += dt;
     HESITATION.scale = STRUCT_CFG.TIME_HOLD_SCALE;
-    if (HESITATION.holdT >= STRUCT_CFG.TIME_HOLD) HESITATION.rampT = 0;
+    if (HESITATION.holdT >= HESITATION.holdDur) HESITATION.rampT = 0;
   } else if (HESITATION.rampT < STRUCT_CFG.TIME_RAMP) {
     HESITATION.rampT += dt;
     const a = Math.min(1, HESITATION.rampT / STRUCT_CFG.TIME_RAMP);
@@ -170,8 +184,10 @@ export function updateHesitation(rawDt: number): number {
 export function resetHesitation() {
   HESITATION.scale = 1.0;
   HESITATION.holdT = 0;
+  HESITATION.holdDur = STRUCT_CFG.TIME_HOLD;
   HESITATION.rampT = STRUCT_CFG.TIME_RAMP;
   HESITATION.active = false;
+  HESITATION.lastMassKg = 0;
 }
 
 // ---- Thermal Strength Curves (V5 5.1 - strictly monotone non-increasing) ----

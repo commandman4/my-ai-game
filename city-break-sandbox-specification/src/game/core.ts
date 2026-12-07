@@ -71,7 +71,9 @@ export async function initPhysics() {
   await RAPIER.init();
   const world = new RAPIER.World({ x: 0, y: WORLD.gravity, z: 0 });
   world.timestep = WORLD.step;
-  world.integrationParameters.numSolverIterations = 3;
+  // v6.0 Part I 1.5: 4 solver iterations for settle (boosted to 8 during active collapse), 5 mm max penetration
+  world.integrationParameters.numSolverIterations = 4;
+  world.integrationParameters.normalizedAllowedLinearError = 0.005;
   phys.world = world;
   const W = WORLD.water, RV = WORLD.river, B = WORLD.bounds + 80;
   const mk = (x0: number, z0: number, x1: number, z1: number, top: number) => {
