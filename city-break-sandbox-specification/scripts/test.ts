@@ -21,10 +21,11 @@ import { GodCamera } from '../src/game/camera';
 import { fx } from '../src/game/fx';
 import { buildCity, city } from '../src/game/city';
 import fs from 'node:fs';
-import { W, queryStanding, updatePieces, resetPieces, release, streamBuildings, promoteAll, takeSnapshot, restoreSnapshot, setCutaway } from '../src/game/pieces';
+import { W, queryStanding, updatePieces, resetPieces, release, makeCompound, streamBuildings, promoteAll, demoteBuilding, takeSnapshot, restoreSnapshot, setCutaway, writeStaticOffset } from '../src/game/pieces';
 import {
   initDestruct, updateDestruct, updateThermal, resetDestruct, damagePiece, dynamicInRadius, boom,
-  removePieceDirect, ignitePiece, extinguish, getThermalStats, getThermalEmitters, collapse,
+  removePieceDirect, ignitePiece, extinguish, getThermalStats, getThermalEmitters, getPendingActionCount,
+  hasPendingActionsFor, getDistrictTotals, sliceAt, collapse,
 } from '../src/game/destruct';
 import {
   STRUCT_CFG, ROLE, ALL_MODES, THERMAL_CURVES, strengthAt, thermalStage,
@@ -44,7 +45,7 @@ import { packGroups, groupsMatch, GROUP, CG_WORLD, CG_VEHICLE, CG_PROJECTILE, CG
 import { getTexturePack } from '../src/game/textures';
 import { TOD_PRESETS, WEATHER_MODS, atmosphere } from '../src/game/atmosphere';
 import { director, isInsideCameraFrustum } from '../src/game/ai';
-import { CHALLENGES, challenges } from '../src/game/challenges';
+import { CHALLENGES, challenges, measureDebrisSpread } from '../src/game/challenges';
 
 let passed = 0;
 async function test(name: string, fn: () => void | Promise<void>) {
@@ -995,10 +996,314 @@ function stepFrames(n: number, dt = 1 / 60) {
   await test('v5 M8: audio enforces anti-click laws & exposes mass voice, creak, quietAfter, spallPop', () => {
     const src = fs.readFileSync(new URL('../src/game/audio.ts', import.meta.url), 'utf8');
     assert.equal(/exponentialRampToValueAtTime\s*\(\s*0\s*,/.test(src), false, 'never exponentialRamp to 0');
+    assert.equal(/gain\.setValueAtTime\s*\(\s*0\s*,/.test(src), false, 'never init gain ramp at hard 0');
     assert.equal(typeof audio.creak, 'function');
     assert.equal(typeof audio.quietAfter, 'function');
     assert.equal(typeof audio.spallPop, 'function');
+    assert.equal(typeof audio.dispose, 'function');
     assert.ok(src.includes('massOsc') && src.includes('38 + 26 * norm'));
+  });
+
+  // ---- Deep bug-fix regression tests ----
+  await test('fix: extinguish removes visual fx.fires & fx.update never re-heats quenched pieces + 24 visual cap parity', () => {
+    fullReset();
+    const flats = W.buildings.find((q) => q.contractTag === 'two_charges');
+    const col = flats.pieces.find((q) => q.floor === 0 && q.role === ROLE.COLUMN);
+    const cam = new THREE.PerspectiveCamera(50, 16 / 9, 0.6, 2000);
+    ignitePiece(col, 'incendiary', 120, 30);
+    assert.equal(fx.fires.length, 1, 'ignitePiece must register paired visual fire');
+    for (let i = 0; i < 30; i++) {
+      updateThermal(0.1);
+      fx.update(0.1, cam, 720);
+    }
+    const tempHot = col.temp;
+    assert.ok(tempHot > 300, `expected hot column > 300 C, got ${tempHot}`);
+    const condBefore = col.cond;
+    // Extinguish and tick BOTH updateThermal AND fx.update for 2 full seconds
+    const res = extinguish(col.cx, col.cy, col.cz, 10, 160);
+    assert.equal(res.quenched, 1);
+    assert.equal(getThermalEmitters().length, 0);
+    assert.equal(fx.fires.length, 0, 'extinguish must remove paired visual fire from fx.fires');
+    const tempRightAfter = col.temp;
+    for (let i = 0; i < 20; i++) {
+      updateThermal(0.1);
+      fx.update(0.1, cam, 720);
+    }
+    assert.ok(col.temp < tempRightAfter - 15, `quenched piece must keep cooling with fx.update active (${tempRightAfter} -> ${col.temp})`);
+    assert.equal(col.cond, condBefore, 'extinguishing & cooling must never restore condition');
+
+    // Standalone ground fire (unmanaged) is also quenched by extinguish()
+    fx.addFire(10, 0.5, 10, null, 'lightning');
+    assert.equal(fx.fires.length, 1);
+    const gRes = extinguish(10, 0.5, 10, 6, 100);
+    assert.equal(gRes.quenched, 1);
+    assert.equal(fx.fires.length, 0);
+
+    // 24-emitter cap keeps visual fx.fires aligned at 24 and removes evicted oldest flame
+    fullReset();
+    const pcs = flats.pieces.filter((q) => q.state === 0 && q.cy >= 0.5).slice(0, 30);
+    const firstEm = ignitePiece(pcs[0], 'incendiary', 10, 30);
+    for (let i = 1; i < pcs.length; i++) ignitePiece(pcs[i], 'incendiary', 10, 30);
+    assert.equal(getThermalEmitters().length, 24);
+    assert.equal(fx.fires.length, 24, 'all 24 active thermal emitters must have visible fx.fires');
+    assert.equal(fx.fires.includes(firstEm.fxRef), false, 'evicted emitter visual fire must be removed');
+    // Removing a burning piece detaches its emitter AND visual fire immediately
+    const livePiece = getThermalEmitters()[0].piece;
+    const liveFx = getThermalEmitters()[0].fxRef;
+    removePieceDirect(livePiece, { src: 'hammer' });
+    assert.equal(fx.fires.includes(liveFx), false, 'breaking a burning piece must remove its visual fire');
+  });
+
+  await test('fix: Reverser restores v5.0 cond/temp/spall/mode/bridge/district, cancels pending collapse, & auto-snapshots C4', () => {
+    fullReset();
+    const annex = W.buildings.find((q) => q.contractTag === 'direction');
+    const pc = annex.pieces.find((q) => q.floor === 0 && q.rootTag === 'south');
+    const upper = annex.pieces.find((q) => q.floor >= 2 && q.state === 0);
+    const mOrig = new THREE.Matrix4();
+    upper.mesh.getMatrixAt(upper.inst, mOrig);
+
+    // Snapshot clean state
+    takeSnapshot();
+    // Heat pc, spall/weaken cond, offset upper, and start a deferred LEAN_TO collapse
+    ignitePiece(pc, 'incendiary', 140, 30);
+    for (let i = 0; i < 25; i++) updateThermal(0.1);
+    assert.ok(pc.cond < 0.9 && pc.temp > 200, 'piece should be hot and weakened before rewind');
+    for (const sw of annex.pieces.filter((q) => q.floor === 0 && q.rootTag === 'south')) removePieceDirect(sw, { src: 'shaped' });
+    collapse(annex);
+    assert.equal(annex.lastMode, 'LEAN_TO');
+    assert.ok(hasPendingActionsFor(annex), 'LEAN_TO must queue deferred hinge_hold');
+    stepFrames(10); // apply mid-hold writeStaticOffset tilt without releasing upper pieces
+
+    // Also break a bridge
+    const br = city.bridges[0];
+    streamBuildings(br.cx, br.cz, Infinity);
+    const dp = br.deckPieces[0];
+    removePieceDirect(dp, { src: 'c4' });
+    collapse(br);
+    assert.equal(br.intact, false, 'bridge should be broken before rewind');
+
+    // Rewind!
+    const rev = restoreSnapshot();
+    assert.ok(rev.restored > 0);
+    assert.equal(pc.state, 0);
+    assert.equal(pc.cond, 1, 'restored piece must recover snapshot cond');
+    assert.equal(pc.temp, 20, 'restored piece must recover snapshot temp');
+    assert.equal(pc.spall, 0, 'restored piece must recover snapshot spall');
+    assert.equal(annex.lastMode, 'NONE', 'restored building must recover lastMode');
+    assert.equal(hasPendingActionsFor(annex), false, 'rewind must cancel pending modeActions');
+    assert.equal(getThermalEmitters().length, 0, 'rewind must remove post-snapshot fires');
+    assert.equal(fx.fires.length, 0, 'rewind must remove post-snapshot visual fires');
+    assert.equal(br.intact, true, 'rewind must restore broken bridge intact flag');
+    assert.equal(getDistrictTotals()[annex.district].down, 0, 'districtTotals.down must match restored state');
+    const mAfter = new THREE.Matrix4();
+    upper.mesh.getMatrixAt(upper.inst, mAfter);
+    for (let k = 0; k < 16; k++) {
+      assert.ok(Math.abs(mOrig.elements[k] - mAfter.elements[k]) < 1e-4, `static offset matrix mismatch at [${k}]`);
+    }
+    // Step past former 600ms hold + 900ms wave to ensure cancelled collapse never fires
+    const standingRestored = annex.standing;
+    stepFrames(100);
+    assert.equal(annex.standing, standingRestored, 'cancelled LEAN_TO must never drop pieces after rewind');
+
+    // Resetting mid-static-offset also restores identity static matrix
+    writeStaticOffset(upper, -1.5, 0.2, -0.15, 0.4, 0.3);
+    assert.equal(upper._offset, true);
+    resetPieces();
+    const mReset = new THREE.Matrix4();
+    upper.mesh.getMatrixAt(upper.inst, mReset);
+    for (let k = 0; k < 16; k++) {
+      assert.ok(Math.abs(mOrig.elements[k] - mReset.elements[k]) < 1e-4, `resetPieces must clear static offset at [${k}]`);
+    }
+
+    // Placed C4 detonation automatically takes a Reverser snapshot
+    fullReset();
+    const tgt = W.buildings.find((q) => q.contractTag === 'two_charges');
+    const s0 = tgt.standing;
+    assert.equal(W.snapshots.length, 0);
+    weapons.fire('c4', { point: new THREE.Vector3(tgt.cx, 1.5, tgt.cz), normal: new THREE.Vector3(0, 1, 0), piece: null }, 1.5);
+    assert.equal(W.snapshots.length, 0, 'placing C4 alone should not waste snapshot slot');
+    weapons.detonateAll();
+    assert.equal(W.snapshots.length, 1, 'detonateAll must capture pre-blast Reverser snapshot');
+    stepFrames(25);
+    assert.ok(tgt.standing < s0, 'C4 detonation should remove pieces');
+    restoreSnapshot();
+    assert.equal(tgt.standing, s0, 'Reverser must undo C4 detonation');
+  });
+
+  await test('fix: demoteBuilding refuses hot, thermally weakened, or pending-collapse buildings', () => {
+    fullReset();
+    const b = W.buildings.find((q) => q.kind === 'building' && !q.alwaysLod0 && q.lod === 0 && q.pieces.length >= 6);
+    assert.ok(b, 'expected streamable LOD0 building');
+    const p = b.pieces[0];
+    p.temp = 260;
+    assert.equal(demoteBuilding(b), false, 'hot building must NOT demote to LOD1');
+    p.temp = 20;
+    p.cond = 0.65;
+    assert.equal(demoteBuilding(b), false, 'thermally weakened building must NOT demote to LOD1');
+    p.cond = 1.0;
+    p._offset = true;
+    assert.equal(demoteBuilding(b), false, 'offset-leaning building must NOT demote to LOD1');
+    p._offset = false;
+    assert.equal(demoteBuilding(b), true, 'pristine building should demote cleanly');
+  });
+
+  await test('fix: sliceAt preserves indestructible Grand Spire core & c02_spire_hollow verifies core intact', () => {
+    fullReset();
+    const spire = W.buildings.find((b) => b.isGrandSpire);
+    streamBuildings(spire.cx, spire.cz, Infinity);
+    const core = spire.pieces.find((p) => p.indestructible);
+    sliceAt(core.cx, core.cy, core.cz, 4);
+    assert.equal(core.state, 0);
+    assert.equal(core.dmg, 0, 'sliceAt must not mutate dmg on indestructible piece');
+    assert.equal(core.cond, 1, 'sliceAt must not mutate cond on indestructible piece');
+    assert.equal(core.cleanCut, false, 'sliceAt must not mark indestructible piece cleanCut');
+
+    // c02_spire_hollow checks exact shell fraction AND core intact
+    challenges.start('c02_spire_hollow', 0);
+    const shell = spire.pieces.filter((p) => !p.indestructible);
+    const need = Math.ceil(shell.length * 0.76);
+    for (let i = 0; i < need; i++) shell[i].state = 3;
+    core.state = 3; // simulate hypothetical broken core
+    challenges.update(0.1, 0);
+    assert.equal(challenges.status, 'running', 'c02_spire_hollow must not pass if core is missing');
+    core.state = 0;
+    challenges.update(0.1, 0);
+    assert.equal(challenges.status, 'won', 'c02_spire_hollow must pass with >=75% shell stripped and core intact');
+    challenges.stop();
+  });
+
+  await test('fix: tsunami has zero dry gaps across front and quenches fires beneath wave height', () => {
+    fullReset();
+    const flats = W.buildings.find((q) => q.contractTag === 'two_charges');
+    const lowCol = flats.pieces.find((q) => q.floor === 0 && q.role === ROLE.COLUMN);
+    ignitePiece(lowCol, 'incendiary', 100, 30);
+    for (let i = 0; i < 20; i++) updateThermal(0.1);
+    const condBefore = lowCol.cond;
+    assert.ok(getThermalEmitters().length === 1 && fx.fires.length === 1);
+    disasters.start('tsunami', { point: new THREE.Vector3(0, 0, 0) }, 1);
+    const wave = disasters.list.find((d) => d.kind === 'tsunami');
+    wave.z = lowCol.cz - 2;
+    disasters.update(1 / 60);
+    assert.equal(getThermalEmitters().length, 0, 'tsunami must extinguish thermal emitters under wave height');
+    assert.equal(fx.fires.length, 0, 'tsunami must extinguish visual fires under wave height');
+    assert.equal(lowCol.temp, 20, 'tsunami must cool swept pieces to ambient 20 C');
+    assert.ok(lowCol.cond <= condBefore, 'tsunami quenching must preserve monotonic cond ratchet');
+    // Verify old gap band x = -828 (between -860 and -796 with R=24) is now covered by stepX=48, R=30
+    let minD = Infinity;
+    for (let x = -864; x <= 864; x += 48) minD = Math.min(minD, Math.abs(x - (-828)));
+    assert.ok(minD < 30, `expected wave query overlap across front, worst offset ${minD}`);
+    disasters.reset();
+  });
+
+  await test('fix: v5.0 contracts block non-charge cheese, frame-0 mid-air wins, school collateral & multi-tool', () => {
+    // 1. Contract 1 rejects mixing hammer with c4
+    fullReset();
+    challenges.start('v5_c1_two_charges', 0);
+    const flats = W.buildings.find((q) => q.contractTag === 'two_charges');
+    bus.emit('weapon', { id: 'c4' });
+    bus.emit('weapon', { id: 'hammer' });
+    for (const p of flats.pieces.filter((q) => q.floor === 0 && q.role === ROLE.COLUMN)) removePieceDirect(p, { src: 'c4' });
+    stepFrames(90);
+    challenges.update(0.1, 0);
+    assert.equal(challenges.status, 'running', 'Contract 1 must reject non-charge destructive tools');
+    challenges.stop();
+
+    // 2. Contract 3 does NOT win on frame 0 mid-air before stagger finishes & pieces drop
+    fullReset();
+    challenges.start('v5_c3_pancake', 0);
+    const fl3 = W.buildings.find((q) => q.contractTag === 'two_charges');
+    for (const p of fl3.pieces.filter((q) => q.floor === 0 && q.role === ROLE.COLUMN)) removePieceDirect(p, { src: 'c4' });
+    collapse(fl3);
+    challenges.update(0.016, 0);
+    assert.equal(challenges.status, 'running', 'Contract 3 must wait until PANCAKE wave drops before winning');
+    challenges.stop();
+
+    // 3. Contract 2 fails if Meridian School sustains collateral damage
+    fullReset();
+    challenges.start('v5_c2_direction', 0);
+    const annex = W.buildings.find((q) => q.contractTag === 'direction');
+    const school = W.buildings.find((q) => q.isSchool);
+    for (const p of annex.pieces.filter((q) => q.floor === 0 && q.rootTag === 'south')) removePieceDirect(p, { src: 'shaped' });
+    school.pieces[0].dmg = 0.5;
+    stepFrames(120);
+    challenges.update(0.1, 0);
+    assert.equal(challenges.status, 'running', 'Contract 2 must reject win when school is damaged');
+    challenges.stop();
+
+    // 4. Contract 10 rejects two different tools on Twin Towers A & B
+    fullReset();
+    challenges.start('v5_c10_the_match', 0);
+    const tA = W.buildings.find((q) => q.contractTag === 'match_a');
+    const tB = W.buildings.find((q) => q.contractTag === 'match_b');
+    for (const p of tA.pieces.filter((q) => q.floor === 0 && q.rootTag === 'south')) removePieceDirect(p, { src: 'hammer' });
+    collapse(tA);
+    for (const p of tB.pieces.filter((q) => q.floor === 0 && q.root && q.role === ROLE.COLUMN)) removePieceDirect(p, { src: 'shaped' });
+    collapse(tB);
+    challenges.update(0.1, 0);
+    assert.equal(challenges.status, 'running', 'Contract 10 must reject using different tools on twin towers');
+    challenges.stop();
+
+    // 5. measureDebrisSpread rotates compound local offset by body quaternion
+    const fakeQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI / 2);
+    const fakeComp = { body: { translation: () => ({ x: 0, y: 10, z: 0 }), rotation: () => fakeQ } };
+    const spread = measureDebrisSpread({
+      cx: 0, cz: 0,
+      pieces: [{ state: 2, floor: 3, cx: 0, cy: 20, cz: 0, lx: 0, ly: 10, lz: 0, comp: fakeComp }],
+    });
+    assert.ok(spread.maxHoriz > 9.5, `rotated compound offset should shift horizontally ~10 m, got ${spread.maxHoriz}`);
+  });
+
+  await test('fix: bus.off unsubscribes cleanly, DOMINO compound impact transfers damage, & ai ignores null G.focus aliasing', () => {
+    let n = 0;
+    const unsub = bus.on('__test_evt', () => n++);
+    bus.emit('__test_evt');
+    unsub();
+    bus.emit('__test_evt');
+    assert.equal(n, 1, 'bus.on unsubscribe handle must stop future deliveries');
+
+    // pickOffscreenSpawn with G.focus = null must not throw or alias _pt
+    const prevFocus = G.focus;
+    G.focus = null;
+    const cam = new THREE.PerspectiveCamera(50, 16 / 9, 0.6, 4800);
+    cam.position.set(0, 160, 240); cam.lookAt(0, 0, 0); cam.updateMatrixWorld(true);
+    director.lastKnown = { x: 0, z: 0, t: 0, confidence: 1 };
+    const node = director.pickOffscreenSpawn(cam);
+    assert.ok(node && Math.hypot(node.x, node.z) >= 180, 'pickOffscreenSpawn must respect >= 180 m from origin when G.focus is null');
+    G.focus = prevFocus;
+
+    // DOMINO compound impact transfer damages neighbouring building via W.onCompoundImpact
+    fullReset();
+    const flats = W.buildings.find((q) => q.contractTag === 'two_charges');
+    const annex = W.buildings.find((q) => q.contractTag === 'direction');
+    const sample = flats.pieces.filter((p) => p.floor === 4).slice(0, 2);
+    const comp = makeCompound(sample, 0, 0, 0, 0, 0);
+    comp.dominoTransfer = 0.62;
+    const targetP = annex.pieces[0];
+    const dmg0 = targetP.dmg;
+    W.onCompoundImpact(comp, 18, { x: targetP.cx, y: targetP.cy, z: targetP.cz });
+    assert.ok(targetP.dmg > dmg0 || targetP.state !== 0, 'DOMINO compound impact must transfer damage to neighbour');
+  });
+
+  await test('fix: live Rapier dispatch covers bridge ZIPPER stagger, shaped-charge SECTION, and static cleanup', () => {
+    // 1. Live bridge collapse dispatches deck removal & marks bridge intact=false
+    fullReset();
+    const br = city.bridges[0];
+    streamBuildings(br.cx, br.cz, Infinity);
+    for (const p of br.pieces.filter((q) => q.root && q.state === 0)) removePieceDirect(p, { src: 'c4' });
+    collapse(br);
+    assert.ok(br.lastMode === 'ZIPPER' || br.lastMode === 'PANCAKE' || br.lastMode === 'SECTION', `unexpected bridge mode ${br.lastMode}`);
+    stepFrames(60);
+    assert.equal(br.intact, false, 'collapsed bridge must report intact=false');
+    assert.ok(br.standing < br.pieces.length, 'bridge pieces must detach under Rapier');
+
+    // 2. Shaped charge cleanCut removes single structural piece & marks cleanCut flag
+    fullReset();
+    const flats = W.buildings.find((q) => q.contractTag === 'two_charges');
+    const col = flats.pieces.find((q) => q.floor === 0 && q.role === ROLE.COLUMN);
+    const removed = removePieceDirect(col, { cleanCut: true, src: 'shaped' });
+    assert.equal(removed, true);
+    assert.equal(col.cleanCut, true);
+    assert.equal(col.state, 1, 'shaped charge must detach targeted piece into dynamic Rapier body');
   });
 
   console.log(`\nALL ${passed} TESTS PASSED`);

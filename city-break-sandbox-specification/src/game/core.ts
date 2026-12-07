@@ -23,8 +23,23 @@ export const rr = (a: number, b: number) => a + (b - a) * rnd();
 // ---- tiny event bus ----
 const handlers: Record<string, ((d: any) => void)[]> = {};
 export const bus = {
-  on(t: string, f: (d: any) => void) { (handlers[t] ||= []).push(f); },
-  emit(t: string, d?: any) { const h = handlers[t]; if (h) for (let i = 0; i < h.length; i++) h[i](d); },
+  on(t: string, f: (d: any) => void) {
+    (handlers[t] ||= []).push(f);
+    return () => bus.off(t, f);
+  },
+  off(t: string, f: (d: any) => void) {
+    const h = handlers[t];
+    if (!h) return;
+    const i = h.indexOf(f);
+    if (i >= 0) h.splice(i, 1);
+  },
+  emit(t: string, d?: any) {
+    const h = handlers[t];
+    if (!h) return;
+    // Snapshot length safely in case a handler unsubscribes during dispatch
+    const snap = h.slice();
+    for (let i = 0; i < snap.length; i++) snap[i](d);
+  },
 };
 
 // ---- shared mutable game context ----

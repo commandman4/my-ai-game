@@ -3,6 +3,8 @@ name: Deploy to GitHub Pages
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -11,7 +13,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -32,28 +34,40 @@ jobs:
         working-directory: city-break-sandbox-specification
         run: npm ci
 
+      - name: Typecheck
+        working-directory: city-break-sandbox-specification
+        run: npm run typecheck
+
       - name: Run regression tests
         working-directory: city-break-sandbox-specification
         run: npm test
+
+      - name: Run collapse simulation smoke check
+        working-directory: city-break-sandbox-specification
+        run: npm run sim
 
       - name: Build single-file bundle
         working-directory: city-break-sandbox-specification
         run: npm run build
 
       - name: Create .nojekyll
+        if: github.event_name != 'pull_request'
         run: touch city-break-sandbox-specification/dist/.nojekyll
 
       - name: Configure Pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v5
         with:
           enablement: true
 
       - name: Upload artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: city-break-sandbox-specification/dist
 
   deploy:
+    if: github.event_name != 'pull_request'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

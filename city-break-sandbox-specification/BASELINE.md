@@ -1,3 +1,5 @@
+> **Historical snapshot (superseded by v5.0/v5.1):** Current world counts (`17,089` pieces, `1,367` buildings, `-9.81 m/s²` gravity) live in `STATE.md`, `BUDGET.md`, and `SESSION_REPORT.md`.
+
 # BASELINE.md — Pre-v3.0 Overhaul Snapshot
 
 Captured `2026-12-06T20:58:30Z` on branch `arena/8fbbbf7f-my-ai-game` at commit `f73c80d` (merged to `main` at `596b0ad`).

@@ -1,4 +1,3 @@
-// @ts-nocheck
 // v5.0 Structural Failure-Mode Engine, Upward Root-Identity Flood Fill, Thermal Strength Curves,
 // Prediction Ghost, Cutaway Palette, Error Ring, and 200 ms Hesitation Clock.
 // INVARIANT: THE MODE IS CHOSEN BY THE SUPPORT PATTERN, NEVER BY THE TOOL.
@@ -134,7 +133,7 @@ export function resetGuardedSystems() { _deadSys.clear(); }
 export const HESITATION = {
   scale: 1.0,
   holdT: 0,
-  rampT: STRUCT_CFG.TIME_RAMP,
+  rampT: STRUCT_CFG.TIME_RAMP as number,
   active: false,
   triggers: 0,
 };
@@ -352,7 +351,7 @@ export function buildContactGraph(b: any, tol = STRUCT_CFG.GRAPH_EPS): number {
   return b.avgDegree;
 }
 
-function needsOK(P: any[], p: any, active: Uint8Array): boolean {
+function needsOK(_P: any[], p: any, active: Uint8Array): boolean {
   const req = p.needs;
   if (!req) return true;
   for (let k = 0; k < req.length; k++) if (!active[req[k]]) return false;
@@ -705,7 +704,6 @@ export function classifyFailure(
 
   const fullPlate = coversFullPlate(b, U);
   const oneSide = isOnOneSide(U, L);
-  const oneRoot = R.length === 1;
   const endsHold = endsHoldAround(U, L);
   const midSpan = isMidSpanPiece(b, hitPiece);
   const centreHolds = centreStillHolds(b, L);

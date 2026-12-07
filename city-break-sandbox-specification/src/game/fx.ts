@@ -243,15 +243,62 @@ export const fx: any = {
     l.geometry.attributes.position.needsUpdate = true; l.material.color.set(color);
     l.visible = true; l.userData.life = 0.18; l.material.opacity = 1;
   },
-  addFire(x, y, z, piece = null, src = 'fire') {
-    if (fx.fires.some((f) => Math.hypot(f.x - x, f.z - z) < 2.5 && Math.abs(f.y - y) < 4)) return null;
-    if (fx.fires.length >= 6) fx.fires.shift();
+  addFire(x, y, z, piece = null, src = 'fire', opts: { managed?: boolean; life?: number } = {}) {
+    const dedupXZ = opts.managed ? 0.6 : 2.0;
+    const dedupY = opts.managed ? 1.0 : 3.5;
+    const dup = fx.fires.find((f) =>
+      (piece && f.piece === piece) ||
+      (!opts.managed && Math.hypot(f.x - x, f.z - z) < dedupXZ && Math.abs(f.y - y) < dedupY)
+    );
+    if (dup) {
+      if (opts.managed) {
+        dup.managed = true;
+        dup.t = 0;
+        if (opts.life != null) dup.life = Math.max(dup.life, opts.life);
+      }
+      return dup;
+    }
+    if (fx.fires.length >= 24) {
+      // Prefer evicting an unmanaged fire first so thermal-emitter visuals stay visible
+      const idx = fx.fires.findIndex((f) => !f.managed);
+      fx.fires.splice(idx >= 0 ? idx : 0, 1);
+    }
     const ox = piece ? x - piece.cx : 0;
     const oy = piece ? y - piece.cy : 0;
     const oz = piece ? z - piece.cz : 0;
-    const f = { x, y, z, piece, ox, oy, oz, t: 0, life: 22 + rnd() * 10, spread: 1 + rnd(), src, acc: 0 };
+    const life = opts.life != null ? opts.life : 22 + rnd() * 10;
+    const f = { x, y, z, piece, ox, oy, oz, t: 0, life, spread: 1 + rnd(), src, acc: 0, managed: !!opts.managed };
     fx.fires.push(f);
     return f;
+  },
+  removeFire(ref: any) {
+    if (!ref) return false;
+    const i = fx.fires.indexOf(ref);
+    if (i < 0) return false;
+    fx.fires.splice(i, 1);
+    return true;
+  },
+  removeFiresInRadius(x: number, y: number, z: number, radius: number) {
+    let removed = 0;
+    for (let i = fx.fires.length - 1; i >= 0; i--) {
+      const f = fx.fires[i];
+      if (Math.hypot(f.x - x, f.y - y, f.z - z) <= radius) {
+        fx.fires.splice(i, 1);
+        removed++;
+      }
+    }
+    return removed;
+  },
+  removeFiresInWave(z: number, halfDepth: number, maxY: number) {
+    let removed = 0;
+    for (let i = fx.fires.length - 1; i >= 0; i--) {
+      const f = fx.fires[i];
+      if (Math.abs(f.z - z) <= halfDepth && f.y <= maxY) {
+        fx.fires.splice(i, 1);
+        removed++;
+      }
+    }
+    return removed;
   },
   clearFires() { fx.fires.length = 0; },
   add(effect: any) { fx.effects.push(effect); },
@@ -286,13 +333,16 @@ export const fx: any = {
       b.userData.life -= dt; b.material.opacity = Math.max(0, b.userData.life / 0.18);
       if (b.userData.life <= 0) b.visible = false;
     }
-    // persistent fires (budget six) — follow moving pieces
+    // persistent fires (cap 24, matching STRUCT_CFG.MAX_EMITTERS) — follow moving pieces
+    const fireInterval = fx.fires.length > 8 ? 0.06 * (fx.fires.length / 8) : 0.06;
     for (let i = fx.fires.length - 1; i >= 0; i--) {
       const f = fx.fires[i];
       f.t += dt; f.acc += dt;
       const pc = f.piece;
       if (pc) {
-        if (pc.state === 1 && pc.body) {
+        if (pc.state === 0) {
+          f.x = pc.cx + f.ox; f.y = Math.max(0.2, pc.cy + f.oy); f.z = pc.cz + f.oz;
+        } else if (pc.state === 1 && pc.body) {
           const bt = pc.body.translation(), bq = pc.body.rotation();
           _fq.set(bq.x, bq.y, bq.z, bq.w);
           _fo.set(f.ox, f.oy, f.oz).applyQuaternion(_fq);
@@ -307,12 +357,13 @@ export const fx: any = {
         }
       }
       if (f.t > f.life) { fx.fires.splice(i, 1); continue; }
-      if (f.acc > 0.06) {
+      if (f.acc > fireInterval) {
         f.acc = 0;
         fx.fire(f.x, f.y, f.z, 2, 2.4, 4.5, 1.1);
         if (rnd() < 0.5) fx.smoke(f.x, f.y + 2, f.z, 1, 3.5, 6, 5, 0.18);
       }
-      if (fx.hooks.burn && pc && pc.state !== 3) fx.hooks.burn(pc, dt);
+      // Emitter-managed fires are heated strictly by the 100 ms raw-dt thermal clock (never double/re-heated here)
+      if (!f.managed && fx.hooks.burn && pc && pc.state !== 3) fx.hooks.burn(pc, dt);
       f.spread -= dt * (G.weatherMods?.fireSpreadMul ?? 1);
       if (f.spread <= 0) {
         f.spread = 1.5 + rnd() * 2;

@@ -319,10 +319,20 @@ export function promoteBuilding(b: any) {
   return true;
 }
 
-export function demoteBuilding(b: any) {
+export function demoteBuilding(b: any, force = false) {
   if (b.lod === 1 || b.alwaysLod0 || b.fallen > 0 || b.destroyed) return false;
+  if (!force && W.hasPendingActions && W.hasPendingActions(b)) return false;
   for (const p of b.pieces) {
-    if (p.state !== 0 || p.dmg > 0.01) return false;
+    if (
+      p.state !== 0 ||
+      p.dmg > 0.01 ||
+      (p.cond ?? 1) < 0.99 ||
+      (p.temp ?? 20) > 20.5 ||
+      (p.spall ?? 0) > 0 ||
+      (p.timberMass ?? 1) < 0.99 ||
+      p.emp ||
+      p._offset
+    ) return false;
   }
   b.lod = 1;
   for (const p of b.pieces) {
@@ -496,6 +506,7 @@ function resolvePieceRGB(p: any): [number, number, number] {
 }
 
 function writeStatic(p: any) {
+  p._offset = false;
   _v1.set(p.cx, p.cy, p.cz); _q1.identity();
   _s1.set(p.hx * 2, p.hy * 2, p.shape ? p.hx * 2 : p.hz * 2);
   _m1.compose(_v1, _q1, _s1);
@@ -543,15 +554,18 @@ export function setGhostPieces(list: any[]) {
   next.forEach((p: any) => { if (!prev.has(p) && p.state === 0 && !p.demoted) setColor(p); });
 }
 
+const _pos = new THREE.Vector3(), _qq = new THREE.Quaternion(), _sc = new THREE.Vector3(), _eu = new THREE.Euler();
+
 export function writeStaticOffset(p: any, dy = 0, rx = 0, rz = 0, dx = 0, dz = 0) {
+  p._offset = true;
   _pos.set(p.cx + dx, p.cy + dy, p.cz + dz);
-  _qq.setFromEuler(new THREE.Euler(rx, 0, rz));
+  _eu.set(rx, 0, rz);
+  _qq.setFromEuler(_eu);
   _sc.set(p.hx * 2, p.hy * 2, p.shape ? p.hx * 2 : p.hz * 2);
   _m1.compose(_pos, _qq, _sc);
   p.mesh.setMatrixAt(p.inst, _m1); W.dirtyM = true;
 }
 
-const _pos = new THREE.Vector3(), _qq = new THREE.Quaternion(), _sc = new THREE.Vector3();
 function writeMatrix(p: any, x, y, z, qx, qy, qz, qw) {
   _pos.set(x, y, z); _qq.set(qx, qy, qz, qw);
   _sc.set(p.hx * 2, p.hy * 2, p.shape ? p.hx * 2 : p.hz * 2);
@@ -642,13 +656,13 @@ export function splitCompound(comp: any) {
   const w = phys.world, R = phys.R;
   if (!comp.body) return;
   const t = comp.body.translation(), q = comp.body.rotation(), lv = comp.body.linvel(), av = comp.body.angvel();
-  const qq = new THREE.Quaternion(q.x, q.y, q.z, q.w), v = new THREE.Vector3();
+  _qq.set(q.x, q.y, q.z, q.w);
   const live = comp.pieces.filter((p: any) => p.state === 2 && p.comp === comp);
   for (const p of live) {
     phys.colliderToPiece.delete(p.collider.handle);
-    v.set(p.lx, p.ly, p.lz).applyQuaternion(qq);
-    const vx = lv.x + av.y * v.z - av.z * v.y, vy = lv.y + av.z * v.x - av.x * v.z, vz = lv.z + av.x * v.y - av.y * v.x;
-    p._split = [t.x + v.x, t.y + v.y, t.z + v.z, vx, vy, vz];
+    _v1.set(p.lx, p.ly, p.lz).applyQuaternion(_qq);
+    const vx = lv.x + av.y * _v1.z - av.z * _v1.y, vy = lv.y + av.z * _v1.x - av.x * _v1.z, vz = lv.z + av.x * _v1.y - av.y * _v1.x;
+    p._split = [t.x + _v1.x, t.y + _v1.y, t.z + _v1.z, vx, vy, vz];
   }
   w.removeRigidBody(comp.body);
   comp.body = null;
@@ -707,17 +721,42 @@ function cullToBudget() {
   W.dynOrder = order.filter((p: any) => p.state === 1 || p.state === 2);
 }
 
-// ---- Reverser tool: 3-deep compact piece-state snapshots ----
+// ---- Reverser tool: 3-deep compact piece & building structural/thermal snapshots ----
 export function takeSnapshot() {
   const n = W.pieces.length;
   const standing = new Uint8Array(n);
+  const emp = new Uint8Array(n);
   const dmg = new Float32Array(n);
+  const cond = new Float32Array(n);
+  const temp = new Float32Array(n);
+  const spall = new Float32Array(n);
+  const timberMass = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     const p = W.pieces[i];
     standing[i] = p.state === 0 ? 1 : 0;
-    dmg[i] = p.dmg;
+    emp[i] = p.emp ? 1 : 0;
+    dmg[i] = p.dmg || 0;
+    cond[i] = p.cond ?? 1;
+    temp[i] = p.temp ?? 20;
+    spall[i] = p.spall || 0;
+    timberMass[i] = p.timberMass ?? 1;
   }
-  W.snapshots.push({ t: G.time, standing, dmg });
+  const bn = W.buildings.length;
+  const bState = new Array(bn);
+  for (let j = 0; j < bn; j++) {
+    const b = W.buildings[j];
+    bState[j] = {
+      destroyed: !!b.destroyed,
+      intact: b.kind === 'bridge' ? !!b.intact : undefined,
+      lastMode: b.lastMode || 'NONE',
+      lastReport: b.lastReport || '',
+      collapseLog: b.collapseLog ? b.collapseLog.map((e: any) => ({ ...e })) : [],
+      srcs: b.srcs ? Array.from(b.srcs) : [],
+      gen: b.gen || 0,
+      reported: !!b.reported,
+    };
+  }
+  W.snapshots.push({ t: G.time, standing, emp, dmg, cond, temp, spall, timberMass, bState });
   if (W.snapshots.length > W.maxSnapshots) W.snapshots.shift();
   return W.snapshots.length;
 }
@@ -727,6 +766,7 @@ export function restoreSnapshot(cx?: number, cz?: number, radius?: number): { re
   const snap = W.snapshots.pop();
   const w = phys.world;
   const r2 = radius != null ? radius * radius : Infinity;
+  const changed = new Set<any>();
   let restored = 0;
   for (let i = 0; i < W.pieces.length; i++) {
     const p = W.pieces[i];
@@ -735,6 +775,12 @@ export function restoreSnapshot(cx?: number, cz?: number, radius?: number): { re
       if (dx * dx + dz * dz > r2) continue;
     }
     const wantStand = snap.standing[i] === 1;
+    const sDmg = snap.dmg[i];
+    const sCond = snap.cond[i];
+    const sTemp = snap.temp[i];
+    const sSpall = snap.spall[i];
+    const sTimber = snap.timberMass[i];
+    const sEmp = snap.emp[i] === 1;
     if (wantStand && p.state !== 0) {
       if (p.state === 1 && p.body) {
         phys.colliderToPiece.delete(p.collider.handle);
@@ -749,32 +795,84 @@ export function restoreSnapshot(cx?: number, cz?: number, radius?: number): { re
         }
       }
       p.body = null; p.comp = null; p.collider = null;
-      p.state = 0; p.dmg = snap.dmg[i]; p.moved = false; p.cleanCut = false; p.emp = false; p.counted = false; p.lowT = 0; p.prevSp = 0;
+      p.state = 0; p.dmg = sDmg; p.cond = sCond; p.temp = sTemp; p.spall = sSpall; p.timberMass = sTimber; p.emp = sEmp;
+      p._spallT = 0; p.moved = false; p.cleanCut = false; p.counted = false; p.lowT = 0; p.prevSp = 0; p.hitCd = 0;
       if (p.b.lod === 0) { p.demoted = false; makeStaticCollider(p); writeStatic(p); }
       else { p.demoted = true; hidePiece(p); }
+      changed.add(p.b);
       restored++;
-    } else if (wantStand && p.state === 0 && Math.abs(p.dmg - snap.dmg[i]) > 0.001) {
-      p.dmg = snap.dmg[i];
-      if (!p.demoted) writeStatic(p);
-      restored++;
+    } else if (wantStand && p.state === 0) {
+      const diff =
+        p._offset ||
+        p.moved ||
+        p.cleanCut ||
+        p.emp !== sEmp ||
+        Math.abs((p.dmg || 0) - sDmg) > 0.001 ||
+        Math.abs((p.cond ?? 1) - sCond) > 0.001 ||
+        Math.abs((p.temp ?? 20) - sTemp) > 0.05 ||
+        Math.abs((p.spall || 0) - sSpall) > 0.001 ||
+        Math.abs((p.timberMass ?? 1) - sTimber) > 0.001;
+      if (diff) {
+        p.dmg = sDmg; p.cond = sCond; p.temp = sTemp; p.spall = sSpall; p.timberMass = sTimber; p.emp = sEmp;
+        p._spallT = 0; p.moved = false; p.cleanCut = false;
+        if (!p.demoted) writeStatic(p);
+        changed.add(p.b);
+        restored++;
+      }
     }
   }
   W.dynOrder = W.dynOrder.filter((p: any) => p.state === 1 || p.state === 2);
-  for (const b of W.buildings) {
+  // Also include buildings that have active pending collapse actions or metadata drift
+  for (let j = 0; j < W.buildings.length; j++) {
+    const b = W.buildings[j];
+    const bs = snap.bState?.[j];
+    const pending = W.hasPendingActions && W.hasPendingActions(b);
+    if (!changed.has(b) && !pending && (!bs || (b.lastMode === bs.lastMode && b.gen === bs.gen && !!b.destroyed === bs.destroyed))) {
+      continue;
+    }
+    changed.add(b);
     let st = 0;
     for (const p of b.pieces) if (p.state === 0) st++;
     b.standing = st;
     b.fallen = b.pieces.length - st;
-    b.destroyed = st === 0 && b.pieces.length > 0;
     b.dirty = false;
-    b.gen = 0;
+    b.lastHitPiece = null;
+    if (bs) {
+      b.lastMode = bs.lastMode;
+      b.lastReport = bs.lastReport;
+      if (b.collapseLog) {
+        b.collapseLog.length = 0;
+        for (const e of bs.collapseLog) b.collapseLog.push({ ...e });
+      }
+      b.srcs.clear();
+      for (const s of bs.srcs) b.srcs.add(s);
+      b.gen = bs.gen;
+      b.reported = bs.reported;
+    } else {
+      b.gen = 0;
+      b.lastMode = 'NONE';
+    }
+    if (b.kind === 'bridge') {
+      const deckUp = (b.deckPieces || []).filter((dp: any) => dp.state === 0).length;
+      b.intact = b.deckPieces?.length ? deckUp === b.deckPieces.length : (bs?.intact ?? true);
+      b.destroyed = !b.intact;
+    } else if (b.kind === 'building' && !b.landmark) {
+      const threshold = b.isGrandSpire ? (b.corePieces || 0) + (b.shellPieces || 0) * 0.22 : b.pieces.length * 0.22;
+      b.destroyed = st <= threshold && b.pieces.length > 0;
+    } else {
+      b.destroyed = st === 0 && b.pieces.length > 0;
+    }
     buildContactGraph(b);
     floodFillBuilding(b);
   }
-  W.dirtyM = W.dirtyC = true;
-  W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true;
-  if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
-  if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
+  if (W.onRestore) W.onRestore(changed);
+  if (changed.size > 0) {
+    W.dirtyM = W.dirtyC = true;
+    W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true;
+    if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
+    if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
+    W.dirtyM = W.dirtyC = false;
+  }
   return { restored, remaining: W.snapshots.length };
 }
 
@@ -811,6 +909,11 @@ export function updatePieces(dt: number) {
     c.synced = asleep;
     if (!asleep) awake += c.pieces.length;
     const t = c.body.translation(), q = c.body.rotation();
+    if (t.y < -30) {
+      for (const p of [...c.pieces]) if (p.state === 2 && p.comp === c) cullPiece(p);
+      i--;
+      continue;
+    }
     _qq.set(q.x, q.y, q.z, q.w);
     for (const p of c.pieces) {
       if (p.state !== 2 || p.comp !== c) continue;
@@ -820,7 +923,9 @@ export function updatePieces(dt: number) {
     if (!asleep && (f + i) % 3 === 0) {
       const v = c.body.linvel(); const sp = Math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
       const age = tnow - c.t0;
-      if ((age > 0.35 && c.prevSp > 9 && sp < c.prevSp * 0.45) || age > 5) { splitCompound(c); i--; continue; }
+      const impacted = age > 0.35 && c.prevSp > 9 && sp < c.prevSp * 0.45;
+      if (impacted && W.onCompoundImpact) W.onCompoundImpact(c, c.prevSp, t);
+      if (impacted || age > 5) { splitCompound(c); i--; continue; }
       c.prevSp = Math.max(sp, c.prevSp * 0.9);
     }
   }
@@ -833,6 +938,14 @@ export function updatePieces(dt: number) {
         p.body.sleep();
         excess--;
         awake--;
+      }
+    }
+    for (let i = 0; i < W.compounds.length && excess > 0; i++) {
+      const c = W.compounds[i];
+      if (c.body && !c.body.isSleeping() && tnow - c.t0 > 0.5) {
+        c.body.sleep();
+        excess -= c.pieces.length;
+        awake = Math.max(0, awake - c.pieces.length);
       }
     }
   }
@@ -868,14 +981,14 @@ export function resetPieces(focusX = 0, focusZ = 0) {
     if (p.state === 1 && p.body) { phys.colliderToPiece.delete(p.collider.handle); w.removeRigidBody(p.body); }
     else if (p.state === 2 && p.collider) { phys.colliderToPiece.delete(p.collider.handle); }
     else if (p.state === 0) {
-      const dirtyLook = p.dmg > 0 || p.emp || p.cond < 1 || p.temp > 20.5 || p.spall > 0 || p.moved;
-      p.dmg = 0; p.emp = false; p.cond = 1.0; p.temp = 20.0; p.spall = 0; p.timberMass = 1.0; p.moved = false; p.cleanCut = false;
+      const dirtyLook = p.dmg > 0 || p.emp || p.cond < 1 || p.temp > 20.5 || p.spall > 0 || (p.timberMass ?? 1) < 1 || p.moved || p._offset;
+      p.dmg = 0; p.emp = false; p.cond = 1.0; p.temp = 20.0; p.spall = 0; p._spallT = 0; p.timberMass = 1.0; p.moved = false; p.cleanCut = false; p._offset = false;
       if (dirtyLook && !p.demoted) writeStatic(p);
       p.counted = false; p.hitCd = 0; p.lowT = 0; p.prevSp = 0;
       continue;
     }
     p.body = null; p.comp = null; p.collider = null;
-    p.state = 0; p.dmg = 0; p.emp = false; p.cond = 1.0; p.temp = 20.0; p.spall = 0; p.timberMass = 1.0; p.moved = false; p.cleanCut = false;
+    p.state = 0; p.dmg = 0; p.emp = false; p.cond = 1.0; p.temp = 20.0; p.spall = 0; p._spallT = 0; p.timberMass = 1.0; p.moved = false; p.cleanCut = false; p._offset = false;
     p.counted = false; p.hitCd = 0; p.lowT = 0; p.prevSp = 0;
     if (p.b.lod === 0) {
       p.demoted = false;
@@ -900,7 +1013,7 @@ export function resetPieces(focusX = 0, focusZ = 0) {
     const dx = b.cx - focusX, dz = b.cz - focusZ;
     const wantLod0 = b.alwaysLod0 || (dx * dx + dz * dz <= p2);
     if (wantLod0 && b.lod === 1) promoteBuilding(b);
-    else if (!wantLod0 && b.lod === 0) demoteBuilding(b);
+    else if (!wantLod0 && b.lod === 0) demoteBuilding(b, true);
   }
   W.streamCursor = 0;
   W.dirtyM = W.dirtyC = W.dirtyLod = true;

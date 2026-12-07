@@ -1,5 +1,4 @@
-// @ts-nocheck
-// EVERY tunable number lives here (City Break v3.0 — Port Meridian 3.24 km²).
+// EVERY tunable number lives here (City Break v5.1 — Port Meridian 3.24 km²).
 
 export const SCALE_TABLE = {
   humanH: 1.8,

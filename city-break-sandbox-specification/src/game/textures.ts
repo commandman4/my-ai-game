@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Headless-safe seeded procedural PBR texture generator (Section 5 of v3.0 overhaul).
 // Pure Uint8Array -> THREE.DataTexture / THREE.DataArrayTexture (zero external URLs, zero DOM canvas).
 // Total GPU footprint: 4.50 MB base (6.00 MB w/ mipmaps), strictly <= 32 MB budget.

@@ -66,11 +66,85 @@ export function getThermalStats() {
 export function getThermalEmitters() { return thermalEmitters; }
 export function getPendingActionCount() { return modeActions.length; }
 
+export function hasPendingActionsFor(b: any): boolean {
+  if (!b) return false;
+  if (b.dirtyQ) return true;
+  for (let i = 0; i < modeActions.length; i++) if (modeActions[i].b === b) return true;
+  for (let i = 0; i < timers.length; i++) if (timers[i].b === b) return true;
+  return false;
+}
+
+function removeEmitterAt(idx: number) {
+  const em = thermalEmitters[idx];
+  thermalEmitters.splice(idx, 1);
+  if (em?.fxRef) fx.removeFire(em.fxRef);
+  return em;
+}
+
+function removeEmitterForPiece(p: any) {
+  for (let i = thermalEmitters.length - 1; i >= 0; i--) {
+    if (thermalEmitters[i].piece === p) removeEmitterAt(i);
+  }
+}
+
+export function syncAfterRestore(changedBuildings: Set<any>) {
+  // Cancel deferred collapse actions, timers, and queued walks for any restored building
+  if (changedBuildings && changedBuildings.size > 0) {
+    for (let i = modeActions.length - 1; i >= 0; i--) {
+      const a = modeActions[i];
+      if (!changedBuildings.has(a.b)) continue;
+      if ('p' in a && a.p) scheduledPieces.delete(a.p);
+      if ('list' in a && a.list) for (const p of a.list) scheduledPieces.delete(p);
+      modeActions.splice(i, 1);
+    }
+    for (let i = timers.length - 1; i >= 0; i--) {
+      if (changedBuildings.has(timers[i].b)) timers.splice(i, 1);
+    }
+    for (let i = dirtyList.length - 1; i >= 0; i--) {
+      if (changedBuildings.has(dirtyList[i])) dirtyList.splice(i, 1);
+    }
+    changedBuildings.forEach((b: any) => {
+      b.dirtyQ = false;
+      b.beat2 = false;
+      b.weaken = 0;
+      for (const p of b.pieces) {
+        scheduledPieces.delete(p);
+        if (p.state === 0 && (p.temp ?? 20) > 20.01) {
+          hotPieces.add(p);
+        } else {
+          hotPieces.delete(p);
+        }
+        if (p.state !== 0 || (p.temp ?? 20) < 100) {
+          removeEmitterForPiece(p);
+        }
+      }
+    });
+  }
+  // Remove any dangling fx.fires attached to restored cool pieces
+  for (let i = fx.fires.length - 1; i >= 0; i--) {
+    const f = fx.fires[i];
+    if (f.piece && changedBuildings?.has(f.piece.b) && (f.piece.temp ?? 20) < 100) {
+      fx.fires.splice(i, 1);
+    }
+  }
+  // Recompute district destruction counts so stats/flatten achievement stay exact after rewind
+  for (const k in districtTotals) districtTotals[k].down = 0;
+  for (const b of W.buildings) {
+    if (b.kind === 'building' && !b.landmark && b.destroyed) {
+      const d = districtTotals[b.district];
+      if (d) d.down++;
+    }
+  }
+}
+
 export function initDestruct() {
   for (const d of DISTRICTS) districtTotals[d.id] = { total: 0, down: 0 };
   for (const b of W.buildings) if (b.kind === 'building' && !b.landmark) districtTotals[b.district].total++;
   W.onFast = onFast;
   W.onBreak = onBreak;
+  W.onCompoundImpact = onCompoundImpact;
+  W.hasPendingActions = hasPendingActionsFor;
+  W.onRestore = syncAfterRestore;
   fx.hooks.burn = burn; fx.hooks.spread = spreadFire;
 }
 
@@ -79,7 +153,7 @@ export function resetDestruct() {
   timers.length = 0;
   modeActions.length = 0;
   scheduledPieces.clear();
-  thermalEmitters.length = 0;
+  while (thermalEmitters.length) removeEmitterAt(thermalEmitters.length - 1);
   hotPieces.clear();
   thermalAcc = 0;
   totalSpallChips = 0;
@@ -103,6 +177,7 @@ function onBreak(p: any) {
   p.moved = true;
   scheduledPieces.delete(p);
   hotPieces.delete(p);
+  removeEmitterForPiece(p);
   if (!b.dirtyQ) { b.dirtyQ = true; dirtyList.push(b); }
   if (b.kind === 'billboard' && !b.reported) { b.reported = true; addStat('billboards'); bus.emit('prop', { kind: 'billboard', x: p.cx, z: p.cz }); }
   if (b.kind === 'busstop' && !b.reported) { b.reported = true; addStat('busstops'); bus.emit('prop', { kind: 'busstop', x: p.cx, z: p.cz }); }
@@ -140,7 +215,7 @@ export function removePieceDirect(p: any, opts: { cleanCut?: boolean; src?: stri
 }
 
 export function damagePiece(p: any, e: number, src: string, cx: number, cy: number, cz: number, impulse = 1) {
-  if (p.state !== 0 || p.tough === Infinity) return false;
+  if (p.state !== 0 || p.indestructible || p.tough === Infinity) return false;
   // Weakened condition (thermal or prior cracks) directly reduces effective toughness
   const effTough = Math.max(0.15, p.tough * Math.max(0.25, p.cond ?? 1));
   let f = e / effTough;
@@ -659,6 +734,22 @@ function onFast(p: any, sp: number, t: any) {
   }
 }
 
+// Rigid compound impact transfer (activates comp.dominoTransfer = 0.62 when a DOMINO tower strikes a neighbour)
+function onCompoundImpact(comp: any, sp: number, t: any) {
+  if (!comp || !comp.pieces?.length || sp < 4) return;
+  const srcB = comp.pieces[0].b;
+  const transfer = comp.dominoTransfer ? comp.dominoTransfer : (srcB?.lastMode === 'DOMINO' ? MODE_TIMING.DOMINO.momentumTransfer : 0.28);
+  const rad = clamp(4 + Math.cbrt(Math.max(1, comp.mass)) * 1.15, 5, 22);
+  const baseE = 0.5 * comp.mass * sp * sp * 0.008 * transfer;
+  if (baseE < 5) return;
+  const debrisSrc = srcB?.srcs?.size === 1 && srcB.srcs.has('quake') ? 'quake' : 'debris';
+  queryStanding(t.x, t.y, t.z, rad, (q, d) => {
+    if (q.b === srcB) return;
+    const fall = Math.max(0.15, 1 - d / rad);
+    damagePiece(q, baseE * fall, debrisSrc, t.x, t.y, t.z, 0.55);
+  });
+}
+
 // ============================================================================
 // v5.0 FIRE, HEAT & TIME (M6)
 // Fixed 100 ms accumulator driven by RAW dt (tab-return clamped to 0.50 s)
@@ -671,12 +762,12 @@ function stepOneThermalTick(h: number) {
     const em = thermalEmitters[i];
     em.life -= h;
     if (em.y < 0.15 || em.life <= 0) {
-      thermalEmitters.splice(i, 1);
+      removeEmitterAt(i);
       continue;
     }
     const p = em.piece;
     if (!p || p.state !== 0) {
-      thermalEmitters.splice(i, 1);
+      removeEmitterAt(i);
       continue;
     }
     p.temp = Math.min(950, (p.temp || 20) + em.powerC * h);
@@ -723,6 +814,12 @@ function stepOneThermalTick(h: number) {
 
     const sm = p.structMat || toStructMat(p.mat);
     const stg = thermalStage(p.temp);
+
+    // Indestructible pieces (landmarks / Grand Spire core) resist thermal degradation & spalling
+    if (p.indestructible) {
+      if (!p.demoted && stg >= 2) setColor(p);
+      return;
+    }
 
     // Stage 2: SPALLING (150-300 C, concrete/masonry surface chips at 4-12 Hz)
     if (stg >= 2 && (sm === 'CONCRETE' || sm === 'MASONRY')) {
@@ -796,13 +893,20 @@ export function ignitePiece(p: any, src = 'incendiary', powerC = 85, life = 35, 
   if (existing) {
     existing.life = Math.max(existing.life, life);
     existing.powerC = Math.max(existing.powerC, powerC);
+    if (!existing.fxRef || !fx.fires.includes(existing.fxRef)) {
+      existing.fxRef = fx.addFire(p.cx, p.cy, p.cz, p, src, { managed: true, life: existing.life });
+      if (existing.fxRef) existing.fxRef.chain = existing.chain;
+    } else {
+      existing.fxRef.t = 0;
+      existing.fxRef.life = Math.max(existing.fxRef.life, existing.life);
+    }
     return existing;
   }
-  // Constitutional 24-emitter cap: consume the OLDEST emitter when spawning #25
+  // Constitutional 24-emitter cap: consume the OLDEST emitter (and its visual flame) when spawning #25
   if (thermalEmitters.length >= STRUCT_CFG.MAX_EMITTERS) {
-    thermalEmitters.shift();
+    removeEmitterAt(0);
   }
-  const fxRef = fx.addFire(p.cx, p.cy, p.cz, p, src);
+  const fxRef = fx.addFire(p.cx, p.cy, p.cz, p, src, { managed: true, life });
   if (fxRef) fxRef.chain = chain;
   const em: FireEmitter = {
     id: nextEmitterId++,
@@ -821,20 +925,23 @@ export function ignitePiece(p: any, src = 'incendiary', powerC = 85, life = 35, 
   return em;
 }
 
-// Extinguisher tool: removes heat & quenches active fires; restores ZERO condition (V2 5.4 / V5 5.1)
+// Extinguisher tool: removes heat & quenches active fires (thermal + visual); restores ZERO condition (V2 5.4 / V5 5.1)
 export function extinguish(x: number, y: number, z: number, radius = 10, coolDropC = 240) {
   let quenched = 0, cooled = 0;
   for (let i = thermalEmitters.length - 1; i >= 0; i--) {
     const em = thermalEmitters[i];
     if (Math.hypot(em.x - x, em.y - y, em.z - z) <= radius) {
-      thermalEmitters.splice(i, 1);
+      removeEmitterAt(i);
       quenched++;
     }
   }
+  // Also quench any standalone/unmanaged visual fires (e.g. lightning/volcano ground flames)
+  quenched += fx.removeFiresInRadius(x, y, z, radius);
   hotPieces.forEach((p: any) => {
     if (Math.hypot(p.cx - x, p.cy - y, p.cz - z) <= radius) {
       p.temp = Math.max(20, (p.temp || 20) - coolDropC);
       // INVARIANT: p.cond and p.spall are NEVER raised by extinguishing!
+      if (p.temp <= 20.01) { p.temp = 20; hotPieces.delete(p); }
       if (!p.demoted) setColor(p);
       cooled++;
     }
@@ -844,9 +951,31 @@ export function extinguish(x: number, y: number, z: number, radius = 10, coolDro
   return { quenched, cooled };
 }
 
-// Legacy fx.hooks callbacks kept for weather/volcano/spread compatibility
+// Silent wave quench (used by tsunami wall passing across z); preserves monotonic cond ratchet
+export function quenchWave(z: number, halfDepth: number, maxY: number) {
+  let quenched = 0, cooled = 0;
+  for (let i = thermalEmitters.length - 1; i >= 0; i--) {
+    const em = thermalEmitters[i];
+    if (Math.abs(em.z - z) <= halfDepth && em.y <= maxY) {
+      removeEmitterAt(i);
+      quenched++;
+    }
+  }
+  quenched += fx.removeFiresInWave(z, halfDepth, maxY);
+  hotPieces.forEach((p: any) => {
+    if (Math.abs(p.cz - z) <= halfDepth && p.cy - p.hy <= maxY) {
+      p.temp = 20;
+      hotPieces.delete(p);
+      if (!p.demoted) setColor(p);
+      cooled++;
+    }
+  });
+  return { quenched, cooled };
+}
+
+// Legacy fx.hooks callback for unmanaged visual fires only (managed emitters are ticked by stepOneThermalTick)
 function burn(p: any, dt: number) {
-  if (!p || p.state !== 0 || p.cy < 0.15) return;
+  if (!p || p.state !== 0 || p.cy < 0.15 || p.indestructible) return;
   if (!thermalEmitters.some((e) => e.piece === p)) {
     p.temp = Math.min(850, (p.temp || 20) + dt * 45);
     hotPieces.add(p);
@@ -884,6 +1013,7 @@ function spreadFire(f: any) {
 export function sliceAt(x: number, y: number, z: number, radius: number) {
   let n = 0;
   queryStanding(x, y, z, radius, (p) => {
+    if (p.indestructible || p.tough === Infinity) return;
     if (Math.abs(p.cy - y) > p.hy + 0.7) return;
     p.b.sliced = G.time; p.b.lastX = x; p.b.lastZ = z;
     p.b.lastHitPiece = p;

@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Geometry & physics deformity audit tool (Section 4.2 of v3.0 overhaul).
 // Detects:
 //   G2  non-unit scale parents that contain collider children
@@ -160,7 +159,7 @@ export function runGeometryAudit(
   if (options.checkOverlaps !== false) {
     const cell = 20;
     const map = new Map<string, any[]>();
-    const active = W.pieces.filter((p) => p.state === 0 && !p.demoted && !p.b?.ignoreOverlapAudit);
+    const active = W.pieces.filter((p: any) => p.state === 0 && !p.demoted && !p.b?.ignoreOverlapAudit);
     for (const p of active) {
       const x0 = Math.floor((p.cx - p.hx) / cell), x1 = Math.floor((p.cx + p.hx) / cell);
       const z0 = Math.floor((p.cz - p.hz) / cell), z1 = Math.floor((p.cz + p.hz) / cell);

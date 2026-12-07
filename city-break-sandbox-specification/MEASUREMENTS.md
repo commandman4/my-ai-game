@@ -1,3 +1,5 @@
+> **Historical snapshot (superseded by v5.0/v5.1):** See `BUDGET.md`, `STATE.md`, and `EVIDENCE/` for current v5.0/v5.1 measurements.
+
 # MEASUREMENTS.md — Port Meridian v3.0 Quantitative Benchmarks
 
 Captured `2026-12-06` on Node.js `v22.22.3` (`three@0.187.0`, `@dimforge/rapier3d-compat@0.21.0`, `vite@7.3.7`). All numbers below are measured directly from command output against the final tuned v3.0 build (`dist/index.html`).
