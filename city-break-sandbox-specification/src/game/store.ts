@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { DEFAULT_SETTINGS, TOOLS } from './config';
 
 // ---- tiny observable store (React reads it with useSyncExternalStore) ----

@@ -5,7 +5,7 @@ import { rnd, rr, bus, clamp, phys } from './core';
 import { CG_WORLD } from './groups';
 import { fx } from './fx';
 import { audio } from './audio';
-import { boom, damagePiece, quakeTick, ignite, dynamicInRadius } from './destruct';
+import { boom, damagePiece, quakeTick, ignite, quenchWave, dynamicInRadius } from './destruct';
 import { queryStanding, cullPiece } from './pieces';
 import { addStat } from './stats';
 import { vehicles } from './vehicles';
@@ -21,6 +21,7 @@ export const disasters: any = {
   init(scene) { disasters.scene = scene; },
   active() { return list.length; },
   start(id: string, hit: any, mult: number) {
+    if (weapons.saveSnap) weapons.saveSnap(false);
     addStat('weapons'); bus.emit('weapon', { id, p: mult, x: hit.point.x, z: hit.point.z });
     const fn = disasters['start_' + id];
     if (fn) fn(hit.point, mult);
@@ -207,10 +208,12 @@ export const disasters: any = {
       for (let i = 0; i < count; i++) fx.dustP.spawn(rr(-860, 860), waveH, d.z + rr(-6, 6), 0, 2, 14, 2, 9, 0.9, 0.95, 1, 0.5, 1, 0.5, 0);
     }
     fx.rumbleAdd(0.5);
-    const R = 24, maxY = 14 * d.m;
+    const R = 30, stepX = 48, maxY = 14 * d.m;
+    // Quench active thermal & visual fires swept under the wave wall
+    quenchWave(d.z, 16, maxY);
     _seenPiece.clear();
     _seenBody.clear();
-    for (let x = -860; x <= 860; x += 64) {
+    for (let x = -864; x <= 864; x += stepX) {
       queryStanding(x, Math.min(8, maxY * 0.4), d.z, R, (p) => {
         if (_seenPiece.has(p) || p.cy - p.hy > maxY) return;
         _seenPiece.add(p);

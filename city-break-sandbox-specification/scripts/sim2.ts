@@ -7,7 +7,7 @@ import { G, initPhysics, phys } from '../src/game/core';
 import { fx } from '../src/game/fx';
 import { buildCity, city } from '../src/game/city';
 import { W, updatePieces, resetPieces } from '../src/game/pieces';
-import { initDestruct, updateDestruct, resetDestruct } from '../src/game/destruct';
+import { initDestruct, updateDestruct, updateThermal, resetDestruct } from '../src/game/destruct';
 import { weapons } from '../src/game/weapons';
 import { disasters } from '../src/game/disasters';
 import { vehicles } from '../src/game/vehicles';
@@ -39,7 +39,7 @@ import { peds } from '../src/game/peds';
       pvt.tick(dt, I); weapons.update(dt); disasters.update(dt); vehicles.update(dt); peds.update(dt);
       const s = performance.now(); phys.world.step(); const e = performance.now() - s;
       worst = Math.max(worst, e); sum += e; n++;
-      updatePieces(dt); updateDestruct(); fx.update(dt, cam, 800);
+      updatePieces(dt); updateDestruct(); updateThermal(dt); fx.update(dt, cam, 800);
       maxDyn = Math.max(maxDyn, W.dynCount);
     }
     console.log(label.padEnd(12), 'step avg', (sum / n).toFixed(2), 'worst', worst.toFixed(1), 'dyn', W.dynCount, 'max', maxDyn, 'awake', W.awake, 'bodies', phys.world.bodies.len());
@@ -58,6 +58,14 @@ import { peds } from '../src/game/peds';
     }
   };
 
+  tryit('hammer', () => weapons.fire('hammer', { ...hit(30, -28), point: new THREE.Vector3(30, 1.5, -28) }, 1), 2);
+  tryit('shaped', () => weapons.fire('shaped', { ...hit(69, -29), point: new THREE.Vector3(69, 1.5, -29) }, 1), 2);
+  tryit('incendiary', () => weapons.fire('incendiary', { ...hit(48, -68), point: new THREE.Vector3(48, 1.5, -68) }, 1), 2);
+  tryit('extinguisher', () => weapons.fire('extinguisher', { ...hit(48, -68), point: new THREE.Vector3(48, 1.5, -68) }, 1), 1);
+  tryit('reverser', () => weapons.fire('reverser', hit(48, -68), 1), 1);
+  tryit('crane', () => weapons.fire('crane', hit(-130, -80), 1), 3);
+  tryit('tunneler', () => weapons.fire('tunneler', hit(-160, -90), 1), 3);
+  tryit('levitator', () => weapons.fire('levitator', hit(-110, -70), 1), 5);
   tryit('tnt', () => { weapons.fire('tnt', hit(-150, -60), 1); weapons.fire('c4', hit(-140, -60), 1); weapons.detonateAll(); }, 3);
   tryit('mine', () => weapons.fire('mine', hit(-100, -50), 1), 2);
   tryit('rocket', () => weapons.fire('rocket', hit(-120, -120), 1), 4);

@@ -1,3 +1,5 @@
+> **Historical snapshot (superseded by v5.0/v5.1):** See `HONESTY.md` and `SESSION_REPORT.md` for current verification scope and open gates.
+
 # HONESTY_REPORT.md — Verification Scope, Caveats & Known Limits (v3.0)
 
 This report strictly separates what was **empirically executed and verified** from what **could not be executed** in the headless sandbox environment.

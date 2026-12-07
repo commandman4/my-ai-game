@@ -85,10 +85,10 @@ export const audio = {
       o.frequency.value = (130 + Math.random() * 30) * Math.max(0.3, G.timeScale);
       const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 620; f.Q.value = 1.6;
       const g = ctx.createGain();
-      g.gain.setValueAtTime(0, now); g.gain.linearRampToValueAtTime(0.14 * level, now + 0.02); g.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+      g.gain.setValueAtTime(0.0001, now); g.gain.linearRampToValueAtTime(Math.max(0.0002, 0.14 * level), now + 0.02); g.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
       o.connect(f); f.connect(g); g.connect(sfxBus);
-      o.start(now); o.stop(now + 0.17);
-      releaseVoice(o, 1, 300);
+      o.start(now); o.stop(now + 0.22);
+      releaseVoice(o, 1, 350);
     }
   },
   // collapse rumble + continuous sawtooth mass voice driven by moving piece count (V6 6.8)
@@ -181,7 +181,7 @@ export const audio = {
     const f = ctx.createBiquadFilter(); f.type = 'lowpass';
     f.frequency.setValueAtTime(3000 + p * 4000, t); f.frequency.exponentialRampToValueAtTime(300, t + dur);
     const g = ctx.createGain();
-    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.9, t + 0.008); g.gain.exponentialRampToValueAtTime(0.001, t + dur + 0.6 * p);
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.9, t + 0.008); g.gain.exponentialRampToValueAtTime(0.001, t + dur + 0.6 * p);
     src.connect(f); f.connect(g); g.connect(sfxBus); g.connect(verbSend);
     const stopDur = dur + 0.6 * p + 0.1;
     src.start(t, Math.random()); src.stop(t + stopDur);
@@ -189,7 +189,7 @@ export const audio = {
     const o = ctx.createOscillator(); o.type = 'sine';
     o.frequency.setValueAtTime(120 * r, t); o.frequency.exponentialRampToValueAtTime(Math.max(25, 40 * r), t + 0.4 + p * 0.3);
     const og = ctx.createGain();
-    og.gain.setValueAtTime(0, t); og.gain.linearRampToValueAtTime(0.9, t + 0.01); og.gain.exponentialRampToValueAtTime(0.001, t + 0.6 + p * 0.5);
+    og.gain.setValueAtTime(0.0001, t); og.gain.linearRampToValueAtTime(0.9, t + 0.01); og.gain.exponentialRampToValueAtTime(0.001, t + 0.6 + p * 0.5);
     o.connect(og); og.connect(sfxBus);
     const oscDur = 0.7 + p * 0.5;
     o.start(t); o.stop(t + oscDur);
@@ -202,9 +202,9 @@ export const audio = {
     voices++;
     const src = ctx.createBufferSource(); src.buffer = noise; src.playbackRate.value = r;
     const f = ctx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 3500;
-    const g = ctx.createGain(); g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.35, t + 0.003); g.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
+    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.35, t + 0.003); g.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
     src.connect(f); f.connect(g); g.connect(sfxBus);
-    src.start(t, Math.random()); src.stop(t + 0.4);
+    src.start(t, Math.random()); src.stop(t + 0.41);
     releaseVoice(src, 1, 600);
     for (let i = 0; i < Math.min(4, n); i++) audio.ping(2200 + Math.random() * 3000, 0.06, i * 0.03);
   },
@@ -213,8 +213,8 @@ export const audio = {
     voices++;
     const t = ctx.currentTime + delay;
     const o = ctx.createOscillator(); o.type = 'triangle'; o.frequency.value = freq * Math.max(0.4, G.timeScale);
-    const g = ctx.createGain(); g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + 0.002); g.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
-    o.connect(g); g.connect(sfxBus); o.start(t); o.stop(t + 0.25);
+    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(Math.max(0.0002, vol), t + 0.002); g.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
+    o.connect(g); g.connect(sfxBus); o.start(t); o.stop(t + 0.26);
     releaseVoice(o, 1, (delay + 0.4) * 1000);
   },
   thump(vol = 0.3, pitch = 70) {
@@ -225,7 +225,7 @@ export const audio = {
     const startF = Math.max(24, pitch * (0.8 + Math.random() * 0.5) * Math.max(0.4, G.timeScale));
     o.frequency.setValueAtTime(startF, t);
     o.frequency.exponentialRampToValueAtTime(Math.max(16, Math.min(30, startF * 0.55)), t + 0.18);
-    const g = ctx.createGain(); g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + 0.004); g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(Math.max(0.0002, vol), t + 0.004); g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
     o.connect(g); g.connect(sfxBus); o.start(t); o.stop(t + 0.28);
     releaseVoice(o, 1, 450);
   },
@@ -235,7 +235,7 @@ export const audio = {
     const src = ctx.createBufferSource(); src.buffer = noise; src.loop = true;
     const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = 1.2;
     f.frequency.setValueAtTime(freq * 0.5, t); f.frequency.linearRampToValueAtTime(freq * 1.5, t + dur * 0.5); f.frequency.linearRampToValueAtTime(freq * 0.6, t + dur);
-    const g = ctx.createGain(); g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + dur * 0.5); g.gain.linearRampToValueAtTime(0.001, t + dur);
+    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(Math.max(0.0002, vol), t + dur * 0.5); g.gain.linearRampToValueAtTime(0.001, t + dur);
     src.connect(f); f.connect(g); g.connect(sfxBus); src.start(t); src.stop(t + dur + 0.1);
     releaseVoice(src, 1, (dur + 0.4) * 1000);
   },
@@ -245,8 +245,8 @@ export const audio = {
     const src = ctx.createBufferSource(); src.buffer = noise;
     const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = kind === 'mg' ? 1800 : 700; f.Q.value = 0.8;
     const g = ctx.createGain(); const len = kind === 'mg' ? 0.06 : 0.22;
-    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(kind === 'mg' ? 0.25 : 0.7, t + 0.003); g.gain.exponentialRampToValueAtTime(0.001, t + len);
-    src.connect(f); f.connect(g); g.connect(sfxBus); src.start(t, Math.random()); src.stop(t + len + 0.05);
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(kind === 'mg' ? 0.25 : 0.7, t + 0.003); g.gain.exponentialRampToValueAtTime(0.001, t + len);
+    src.connect(f); f.connect(g); g.connect(sfxBus); src.start(t, Math.random()); src.stop(t + len + 0.06);
     releaseVoice(src, 1, 400);
   },
   zap() {
@@ -254,8 +254,8 @@ export const audio = {
     const t = ctx.currentTime; voices++;
     const o = ctx.createOscillator(); o.type = 'sawtooth';
     o.frequency.setValueAtTime(1800, t); o.frequency.exponentialRampToValueAtTime(90, t + 0.25);
-    const g = ctx.createGain(); g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.25, t + 0.003); g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
-    o.connect(g); g.connect(sfxBus); g.connect(verbSend); o.start(t); o.stop(t + 0.35);
+    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.25, t + 0.003); g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+    o.connect(g); g.connect(sfxBus); g.connect(verbSend); o.start(t); o.stop(t + 0.36);
     releaseVoice(o, 1, 500);
   },
   beep(freq = 880, dur = 0.08) {
@@ -263,13 +263,23 @@ export const audio = {
     voices++;
     const t = ctx.currentTime;
     const o = ctx.createOscillator(); o.type = 'square'; o.frequency.value = freq;
-    const g = ctx.createGain(); g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.06, t + 0.004); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    o.connect(g); g.connect(sfxBus); o.start(t); o.stop(t + dur + 0.02);
-    releaseVoice(o, 1, (dur + 0.15) * 1000);
+    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.06, t + 0.004); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g); g.connect(sfxBus); o.start(t); o.stop(t + dur + 0.06);
+    releaseVoice(o, 1, (dur + 0.2) * 1000);
   },
   slow(on: boolean) {
     if (!ctx) return;
     const t = ctx.currentTime;
     comp.threshold.setTargetAtTime(on ? -24 : -14, t, 0.1);
+  },
+  dispose() {
+    if (!ctx) return;
+    try { rumbleSrc?.stop(); } catch { /* ignore */ }
+    try { massOsc?.stop(); } catch { /* ignore */ }
+    try { ctx.close(); } catch { /* ignore */ }
+    ctx = null;
+    voices = 0;
+    wasMajorCollapse = false;
+    impactStamps = [];
   },
 };

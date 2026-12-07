@@ -10,6 +10,8 @@ import { boom } from './destruct';
 import { addDamage, addStat, unlock } from './stats';
 import { city } from './city';
 
+const _vq = new THREE.Quaternion();
+const _ve = new THREE.Euler(0, 0, 0, 'YXZ');
 const pal = [0xc43b30, 0x2f6aa6, 0xe0b32a, 0xdadada, 0x3b3f46, 0x4f8f5a, 0xe07a2b, 0x8b5aa0];
 const geoCache: Record<string, THREE.BufferGeometry> = {};
 const matCache: Record<string, THREE.MeshStandardMaterial> = {};
@@ -126,9 +128,10 @@ export const vehicles: any = {
   makeBody(v, type) {
     const R = phys.R, w = phys.world, d = v.def;
     if (v.body) { phys.colliderToVehicle.delete(v.collider.handle); w.removeRigidBody(v.body); }
-    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(v.pitch || 0, v.yaw, v.roll || 0, 'YXZ'));
+    _ve.set(v.pitch || 0, v.yaw, v.roll || 0, 'YXZ');
+    _vq.setFromEuler(_ve);
     let desc = type === 'kin' ? R.RigidBodyDesc.kinematicPositionBased() : R.RigidBodyDesc.dynamic();
-    desc.setTranslation(v.pos.x, v.pos.y, v.pos.z).setRotation({ x: q.x, y: q.y, z: q.z, w: q.w });
+    desc.setTranslation(v.pos.x, v.pos.y, v.pos.z).setRotation({ x: _vq.x, y: _vq.y, z: _vq.z, w: _vq.w });
     if (type === 'dyn') { desc.setLinearDamping(0.15).setAngularDamping(1.4); if (v.kind === 'tank') desc.enabledRotations(false, true, false); }
     const body = w.createRigidBody(desc);
     const cd = R.ColliderDesc.cuboid(d.hx, d.hy, d.hz).setDensity(d.dens).setFriction(0.6).setRestitution(0.1).setCollisionGroups(CG_VEHICLE);

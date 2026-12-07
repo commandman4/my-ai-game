@@ -1,9 +1,12 @@
-// @ts-nocheck
-// 12 seeded demolition challenges spanning all 8 districts, bridges, The Grand Spire, weather & tools.
-import { G, bus } from './core';
+// 16 seeded challenges (4 v5.0 Demolition Brief contracts + 12 district challenges).
+import { G, bus, _q1, _v1 } from './core';
 import { city } from './city';
 import { W } from './pieces';
+import { hasPendingActionsFor } from './destruct';
 import { ui } from './store';
+
+const CHARGE_TOOLS = new Set(['tnt', 'c4', 'shaped']);
+const NEUTRAL_TOOLS = new Set(['reverser', 'extinguisher']);
 
 export interface ChallengeDef {
   id: string;
@@ -22,23 +25,33 @@ export interface ChallengeDef {
   check: (st: any) => { progress: number; target: number; done: boolean; failReason?: string };
 }
 
-// Compute live fallen debris centroid & max horizontal spread relative to building footprint centre
+// Compute live fallen debris centroid, max horizontal spread & vertical drop relative to rest footprint
 export function measureDebrisSpread(b: any) {
-  if (!b) return { fallen: 0, storeys: 0, centroidDist: 0, avgHoriz: 0, maxHoriz: 0, dx: 0, dz: 0 };
+  if (!b) return { fallen: 0, storeys: 0, centroidDist: 0, avgHoriz: 0, maxHoriz: 0, avgDrop: 0, dx: 0, dz: 0 };
   const floors = new Set<number>();
-  let n = 0, sx = 0, sz = 0, sumD = 0, maxD = 0;
+  let n = 0, sx = 0, sz = 0, sumD = 0, maxD = 0, sumDrop = 0;
   for (const p of b.pieces) {
     if (p.state === 0) continue;
     floors.add(p.floor);
-    let px = p.cx, pz = p.cz;
-    if (p.state === 1 && p.body) { const t = p.body.translation(); px = t.x; pz = t.z; }
-    else if (p.state === 2 && p.comp?.body) { const t = p.comp.body.translation(); px = t.x + p.lx; pz = t.z + p.lz; }
+    let px = p.cx, py = p.cy, pz = p.cz;
+    if (p.state === 1 && p.body) {
+      const t = p.body.translation();
+      px = t.x; py = t.y; pz = t.z;
+    } else if (p.state === 2 && p.comp?.body) {
+      const t = p.comp.body.translation(), q = p.comp.body.rotation();
+      _q1.set(q.x, q.y, q.z, q.w);
+      _v1.set(p.lx, p.ly, p.lz).applyQuaternion(_q1);
+      px = t.x + _v1.x; py = t.y + _v1.y; pz = t.z + _v1.z;
+    } else if (p.state === 3) {
+      py = 0;
+    }
     // Horizontal travel from piece's OWN rest footprint (straight-down pancake measure)
     const travel = Math.hypot(px - p.cx, pz - p.cz);
     sx += px; sz += pz; sumD += travel; if (travel > maxD) maxD = travel;
+    sumDrop += Math.max(0, p.cy - py);
     n++;
   }
-  if (n === 0) return { fallen: 0, storeys: 0, centroidDist: 0, avgHoriz: 0, maxHoriz: 0, dx: 0, dz: 0 };
+  if (n === 0) return { fallen: 0, storeys: 0, centroidDist: 0, avgHoriz: 0, maxHoriz: 0, avgDrop: 0, dx: 0, dz: 0 };
   const mx = sx / n - b.cx, mz = sz / n - b.cz;
   return {
     fallen: n,
@@ -46,6 +59,7 @@ export function measureDebrisSpread(b: any) {
     centroidDist: Math.hypot(mx, mz),
     avgHoriz: sumD / n,
     maxHoriz: maxD,
+    avgDrop: sumDrop / n,
     dx: mx,
     dz: mz,
   };
@@ -63,12 +77,17 @@ export const CHALLENGES: ChallengeDef[] = [
       const m = measureDebrisSpread(b);
       const used = st.chargesUsed || 0;
       const withinCap = used <= 2;
-      const done = withinCap && used >= 1 && m.storeys >= 3 && m.centroidDist <= 6.0;
+      const badBldgSrc = b?.srcs ? Array.from(b.srcs).find((s: any) => s !== 'debris' && !CHARGE_TOOLS.has(s)) : null;
+      const badFired = st.nonChargeTool || badBldgSrc;
+      const settled = !!b && !hasPendingActionsFor(b) && m.avgDrop >= 1.2;
+      const done = !badFired && withinCap && used >= 1 && m.storeys >= 3 && m.centroidDist <= 6.0 && settled;
       return {
         progress: m.storeys,
         target: 3,
         done,
-        failReason: !withinCap ? `Charge budget exceeded (${used}/2)` : undefined,
+        failReason: badFired
+          ? `Non-charge tool used (${badFired})`
+          : (!withinCap ? `Charge budget exceeded (${used}/2)` : undefined),
       };
     },
   },
@@ -85,17 +104,18 @@ export const CHALLENGES: ChallengeDef[] = [
       const m = measureDebrisSpread(b);
       const frac = m.fallen / Math.max(1, b.pieces.length);
       const toSx = school.cx - b.cx, toSz = school.cz - b.cz;
-      // Prefer logged hinge direction if pieces just detached, fallback to debris centroid shift
+      // Prefer debris centroid shift once moved, fallback to logged hinge direction
       const log = b.collapseLog && b.collapseLog.length ? b.collapseLog[0] : null;
       const fx = m.centroidDist > 0.4 ? m.dx : (log ? log.dirX : 0);
       const fz = m.centroidDist > 0.4 ? m.dz : (log ? log.dirZ : 0);
       const dot = fx * toSx + fz * toSz;
       const away = dot < 0 && (Math.hypot(fx, fz) > 0.1);
+      const settled = !hasPendingActionsFor(b) && m.avgDrop >= 1.2;
       const pct = Math.min(100, Math.round((frac / 0.25) * 100));
       return {
         progress: schoolHits > 0 ? 0 : pct,
         target: 100,
-        done: schoolHits === 0 && frac >= 0.25 && away,
+        done: schoolHits === 0 && frac >= 0.25 && away && settled,
         failReason: schoolHits > 0 ? `School collateral (${schoolHits} pieces)` : undefined,
       };
     },
@@ -111,10 +131,11 @@ export const CHALLENGES: ChallengeDef[] = [
       const m = measureDebrisSpread(b);
       const isPancake = b.lastMode === 'PANCAKE' || (b.collapseLog || []).some((e: any) => e.mode === 'PANCAKE');
       const tight = m.avgHoriz <= 5.0 && m.maxHoriz <= 8.0;
+      const settled = !hasPendingActionsFor(b) && m.avgDrop >= 1.2;
       return {
         progress: m.storeys,
         target: 4,
-        done: isPancake && m.storeys >= 4 && tight,
+        done: isPancake && m.storeys >= 4 && tight && settled,
       };
     },
   },
@@ -129,15 +150,19 @@ export const CHALLENGES: ChallengeDef[] = [
       if (!a || !b) return { progress: 0, target: 2, done: false };
       const mA = a.lastMode && a.lastMode !== 'NONE' ? a.lastMode : '';
       const mB = b.lastMode && b.lastMode !== 'NONE' ? b.lastMode : '';
-      const tools = st.toolsUsed ? st.toolsUsed.size : 0;
+      // Prefer actual tools that damaged either Twin Tower (ignores harmless empty-ground clicks / reverser)
+      const towerTools = new Set<string>();
+      for (const s of (a.srcs || [])) if (s && s !== 'debris' && !NEUTRAL_TOOLS.has(s)) towerTools.add(s);
+      for (const s of (b.srcs || [])) if (s && s !== 'debris' && !NEUTRAL_TOOLS.has(s)) towerTools.add(s);
+      const tools = towerTools.size > 0 ? towerTools.size : (st.toolsUsed ? st.toolsUsed.size : 0);
       const sameTool = tools <= 1;
       const distinct = !!(mA && mB && mA !== mB);
       const prog = (mA ? 1 : 0) + (mB && mB !== mA ? 1 : 0);
       return {
         progress: prog,
         target: 2,
-        done: distinct && sameTool,
-        failReason: !sameTool ? 'Used more than one tool' : undefined,
+        done: distinct && sameTool && tools >= 1,
+        failReason: !sameTool ? `Used more than one tool (${Array.from(towerTools).join(', ')})` : undefined,
       };
     },
   },
@@ -157,10 +182,25 @@ export const CHALLENGES: ChallengeDef[] = [
     check: (st) => {
       const sp = W.buildings.find((b: any) => b.isGrandSpire);
       if (!sp) return { progress: 0, target: 100, done: false };
-      const shellFallen = Math.max(0, sp.fallen);
-      const pct = Math.min(100, Math.round((shellFallen / Math.max(1, sp.shellPieces * 0.78)) * 100));
+      let shellTotal = 0, shellFallen = 0, coreTotal = 0, coreStanding = 0;
+      for (const p of sp.pieces) {
+        if (p.indestructible) {
+          coreTotal++;
+          if (p.state === 0) coreStanding++;
+        } else {
+          shellTotal++;
+          if (p.state !== 0) shellFallen++;
+        }
+      }
+      const coreIntact = coreTotal > 0 && coreStanding === coreTotal;
+      const pct = Math.min(100, Math.round((shellFallen / Math.max(1, shellTotal * 0.75)) * 100));
       void st;
-      return { progress: pct, target: 100, done: !!sp.destroyed };
+      return {
+        progress: coreIntact ? pct : 0,
+        target: 100,
+        done: coreIntact && shellTotal > 0 && shellFallen >= shellTotal * 0.75,
+        failReason: !coreIntact ? 'Spire core damaged' : undefined,
+      };
     },
   },
   {
@@ -245,7 +285,7 @@ export const challenges: any = {
   active: null as ChallengeDef | null,
   status: 'idle' as 'idle' | 'running' | 'won' | 'lost',
   elapsed: 0,
-  st: { downBy: {} as Record<string, number>, arcs: 0, vehicles: 0, damage: 0, levs: 0, chargesUsed: 0, toolsUsed: new Set<string>() },
+  st: { downBy: {} as Record<string, number>, arcs: 0, vehicles: 0, damage: 0, levs: 0, chargesUsed: 0, nonChargeTool: '' as string, toolsUsed: new Set<string>() },
   startDamage: 0,
   completed: new Set<string>(),
 
@@ -256,7 +296,7 @@ export const challenges: any = {
     challenges.status = 'running';
     challenges.elapsed = 0;
     challenges.startDamage = curDamage;
-    challenges.st = { downBy: {}, arcs: 0, vehicles: 0, damage: 0, levs: 0, chargesUsed: 0, toolsUsed: new Set<string>() };
+    challenges.st = { downBy: {}, arcs: 0, vehicles: 0, damage: 0, levs: 0, chargesUsed: 0, nonChargeTool: '', toolsUsed: new Set<string>() };
     challenges.pushUI();
     return def;
   },
@@ -320,7 +360,8 @@ bus.on('vehicle_down', () => {
 bus.on('weapon', (e) => {
   if (challenges.status !== 'running') return;
   if (e?.id === 'levitator') challenges.st.levs++;
-  if (e?.id === 'tnt' || e?.id === 'c4' || e?.id === 'shaped') challenges.st.chargesUsed = (challenges.st.chargesUsed || 0) + 1;
-  if (e?.id && e.id !== 'reverser') challenges.st.toolsUsed?.add(e.id);
+  if (e?.id && CHARGE_TOOLS.has(e.id)) challenges.st.chargesUsed = (challenges.st.chargesUsed || 0) + 1;
+  else if (e?.id && !NEUTRAL_TOOLS.has(e.id) && !challenges.st.nonChargeTool) challenges.st.nonChargeTool = e.id;
+  if (e?.id && !NEUTRAL_TOOLS.has(e.id)) challenges.st.toolsUsed?.add(e.id);
 });
 void G;

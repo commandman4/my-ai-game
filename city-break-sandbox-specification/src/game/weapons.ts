@@ -41,15 +41,20 @@ export const weapons: any = {
   charges: [] as any[], projectiles: [] as any[], entities: [] as any[], laser: null as any, lastSnapT: -99,
   init(scene) { weapons.scene = scene; },
   count() { return weapons.charges.length; },
+  saveSnap(force = false) {
+    if (!force && G.time - weapons.lastSnapT < 1.5) return;
+    weapons.lastSnapT = G.time;
+    takeSnapshot();
+    ui.set({ snapshots: W.snapshots.length });
+  },
   fire(id: string, hit: any, p: number) {
     const t = TOOL_BY_ID[id];
+    if (!t) return;
     const radius = t.radius * p, power = t.power * p;
     const pt = hit.point;
     // Save compact piece snapshot (3-deep ring buffer for Reverser tool, throttled >= 1.5s)
-    if (id !== 'reverser' && id !== 'tnt' && id !== 'c4' && id !== 'mine' && G.time - weapons.lastSnapT >= 1.5) {
-      weapons.lastSnapT = G.time;
-      takeSnapshot();
-      ui.set({ snapshots: W.snapshots.length });
+    if (id !== 'reverser' && id !== 'tnt' && id !== 'c4' && id !== 'mine') {
+      weapons.saveSnap(false);
     }
     addStat('weapons'); bus.emit('weapon', { id, p, x: pt.x, z: pt.z });
     G.lastWeapon = id;
@@ -60,10 +65,11 @@ export const weapons: any = {
   placeCharge(kind, hit, radius, power) {
     const mat = kind === 'mine' ? matMine : kind === 'c4' ? matC4 : matTnt;
     const m = new THREE.Mesh(boxGeo, mat);
-    const n = hit.normal.clone();
+    const n = _off.copy(hit.normal);
+    if (n.lengthSq() < 1e-6) n.set(0, 1, 0); else n.normalize();
     if (kind === 'tnt') m.scale.set(1.2, 1.4, 1.2); else if (kind === 'c4') m.scale.set(1.3, 0.5, 0.9); else m.scale.set(1.3, 0.25, 1.3);
     m.position.copy(hit.point).addScaledVector(n, m.scale.y * 0.5);
-    m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), n);
+    m.quaternion.setFromUnitVectors(_upY, n);
     m.castShadow = true;
     const led = new THREE.Mesh(boxGeo, matLed); led.scale.set(0.2, 0.2, 0.2); led.position.set(0.25, 0.55, 0.2); m.add(led);
     weapons.scene.add(m);
@@ -122,11 +128,16 @@ export const weapons: any = {
   fire_mine(h, r, p) { weapons.placeCharge('mine', h, r, p); },
   detonateAll() {
     const list = weapons.charges.filter((c) => c.kind !== 'mine' && c.fuse < 0);
-    list.forEach((c, i) => { c.fuse = i * 0.06; });
-    if (list.length) audio.beep(300, 0.12);
+    if (list.length) {
+      // Snapshot pre-blast world state so Reverser can undo placed C4/TNT demolitions
+      weapons.saveSnap(true);
+      list.forEach((c, i) => { c.fuse = i * 0.06; });
+      audio.beep(300, 0.12);
+    }
   },
   explodeCharge(c) {
     const i = weapons.charges.indexOf(c); if (i < 0) return;
+    if (c.kind === 'mine') weapons.saveSnap(false);
     weapons.charges.splice(i, 1);
     weapons.scene.remove(c.mesh);
     ui.set({ c4: weapons.charges.filter((q) => q.kind !== 'mine').length });
@@ -356,7 +367,10 @@ export const weapons: any = {
       // Keep stuck charges attached to moving/falling pieces instead of floating in mid-air
       const pc = c.piece;
       if (pc) {
-        if (pc.state === 1 && pc.body) {
+        if (pc.state === 0) {
+          c.x = pc.cx + c.ox; c.y = pc.cy + c.oy; c.z = pc.cz + c.oz;
+          c.mesh.position.set(c.x, c.y, c.z);
+        } else if (pc.state === 1 && pc.body) {
           const bt = pc.body.translation(), bq = pc.body.rotation();
           _cq.set(bq.x, bq.y, bq.z, bq.w);
           _off.set(c.ox, c.oy, c.oz).applyQuaternion(_cq);

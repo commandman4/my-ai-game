@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Rapier 0.21.0 InteractionGroups bit layout (empirically verified against
 // node_modules/@dimforge/rapier3d-compat/dist/geometry/interaction_groups.d.ts
 // and runtime castRayAndGetNormal):

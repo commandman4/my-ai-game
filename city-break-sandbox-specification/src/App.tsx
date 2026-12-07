@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { useEffect, useRef } from 'react';
 import { game } from './game/game';
 import { ui } from './game/store';
@@ -16,7 +15,7 @@ export default function App() {
   useEffect(() => {
     if (booted.current || !ref.current) return;
     booted.current = true;
-    game.init(ref.current).catch((e) => {
+    game.init(ref.current).catch((e: any) => {
       console.error('[boot]', e);
       ui.set({ bootError: e?.message || String(e) || 'Failed to start game.' });
     });

@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Responders (3 escalation stages, belief/last-known pos, retreat, toggleable combat, zero frustum spawns)
 // + Pacing Director (spectacleLocked during huge collapses so spawns never steal frame budget).
 import * as THREE from 'three';
@@ -12,6 +11,7 @@ import { audio } from './audio';
 const _frustum = new THREE.Frustum();
 const _projScreen = new THREE.Matrix4();
 const _pt = new THREE.Vector3();
+const _zeroFocus = new THREE.Vector3();
 
 export function isInsideCameraFrustum(x: number, y: number, z: number, camera?: THREE.PerspectiveCamera): boolean {
   if (!camera) return false;
@@ -66,7 +66,7 @@ export const director: any = {
   pickOffscreenSpawn(camera?: THREE.PerspectiveCamera): any {
     const nodes = city.graph.nodes;
     if (!nodes.length) return null;
-    const focus = G.focus || _pt.set(0, 0, 0);
+    const focus = G.focus || _zeroFocus;
     const lx = director.lastKnown.x, lz = director.lastKnown.z;
     let best: any = null, bestScore = Infinity;
     for (let i = 0; i < nodes.length; i++) {

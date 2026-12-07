@@ -48,7 +48,7 @@ export function Screens() {
         <div className="text-center">
           <div className="text-[11px] uppercase tracking-[0.5em] text-slate-300">Destruction sandbox</div>
           <h1 className="text-6xl sm:text-8xl font-black tracking-tight text-white" style={{ textShadow: '0 4px 30px rgba(255,120,50,.6)' }}>CITY BREAK</h1>
-          <div className="text-slate-200 mt-1 tracking-widest">PORT MERIDIAN · v5.0 · 3.24 KM²</div>
+          <div className="text-slate-200 mt-1 tracking-widest">PORT MERIDIAN · v5.1 · 3.24 KM²</div>
         </div>
         <div className="glass rounded-2xl p-5 text-center max-w-md w-full">
           <div className="text-[10px] uppercase tracking-widest text-slate-400">Lifetime damage</div>

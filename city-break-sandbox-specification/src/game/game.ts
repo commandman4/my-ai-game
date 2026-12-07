@@ -32,8 +32,6 @@ import { challenges, CHALLENGES } from './challenges';
 import { runGeometryAudit, highlightAuditOffenders, clearAuditMarkers, printAuditReport } from './audit';
 
 const _ray = new THREE.Raycaster();
-const _sky = new THREE.Color();
-const _warmSky = new THREE.Color(0xe8a574);
 const _zero = new THREE.Vector3();
 const PostShader = {
   uniforms: { tDiffuse: { value: null }, uThermal: { value: 0 }, uVig: { value: 1 }, uTime: { value: 0 }, uGrain: { value: 0.035 } },
@@ -72,10 +70,17 @@ export const game: any = {
   async init(canvas: HTMLCanvasElement) {
     try {
       installErrorRing();
-      onErrorRing(() => ui.set({ errors: ERRORS.slice() }));
-      bus.on('after_report', (e: any) => {
-        if (e?.report) ui.set({ afterReport: e.report });
-      });
+      if (game._unsubs) { game._unsubs.forEach((fn: () => void) => fn()); }
+      game._unsubs = [
+        onErrorRing(() => ui.set({ errors: ERRORS.slice() })),
+        bus.on('after_report', (e: any) => {
+          if (e?.report) ui.set({ afterReport: e.report });
+        }),
+        bus.on('reverser', () => {
+          game._lastHoverPiece = null;
+          game._lastHoverStanding = -1;
+        }),
+      ];
       G.settings = ui.get().settings;
       ui.set({ bootError: '', loadMsg: 'Starting physics…' });
       await initPhysics();
@@ -146,13 +151,15 @@ export const game: any = {
   },
 
   dispose() {
+    if (game._unsubs) { game._unsubs.forEach((fn: () => void) => fn()); game._unsubs = []; }
     if (game.ac) { game.ac.abort(); game.ac = null; }
     if (G.renderer) G.renderer.setAnimationLoop(null);
     if (G.timer && G.timer.disconnect) G.timer.disconnect();
     game.laserActive = false;
     try {
       pvt.exit(false, false); pvt.reset();
-      weapons.reset(); disasters.reset(); director.reset(); vehicles.clearAll(); fx.reset();
+      weapons.reset(); disasters.reset(); director.reset(); vehicles.clearAll(); resetDestruct(); fx.reset();
+      audio.dispose();
       if (G.scene) clearAuditMarkers(G.scene);
       atmosphere.dispose();
     } catch { /* ignore during teardown */ }
@@ -278,7 +285,7 @@ export const game: any = {
     director.reset();
     vehicles.clearAll(); weapons.reset(); disasters.reset();
     resetPieces(); resetDestruct(); resetHesitation(); resetGuardedSystems(); fx.reset(); city.resetGround();
-    game._lastHoverPiece = null; game._predMode = 'NONE'; game._predCount = 0;
+    game._lastHoverPiece = null; game._lastHoverStanding = -1; game._predMode = 'NONE'; game._predCount = 0;
     if (G.scene && ui.get().auditOn) clearAuditMarkers(G.scene);
     vehicles.initTraffic(); peds.reset(); feed.clear();
     challenges.stop();
@@ -448,6 +455,8 @@ export const game: any = {
       I.keys.clear(); I.left = I.right = false;
       if (W.cutaway) { setCutaway(false); ui.set({ cutaway: false }); }
       if (W.ghostSet.size) setGhostPieces([]);
+      game._lastHoverPiece = null;
+      game._lastHoverStanding = -1;
       if (game.laserActive) { weapons.laserEnd(); game.laserActive = false; }
     }, sig);
   },
@@ -481,12 +490,14 @@ export const game: any = {
     if (scr === 'title') cam.goalYaw += rawDt * 0.06;
     if (scr === 'none') cam.keys(rawDt, I.keys);
     game.updatePick();
-    // Aim-change prediction ghost (runs ONLY when hovered piece or tool changes, never every frame)
+    // Aim-change prediction ghost (runs ONLY when hovered piece or its building's standing count changes)
     const curTool = ui.get().tool;
     const wantGhost = scr === 'none' && !pvt.v && (W.cutaway || curTool === 'hammer' || curTool === 'shaped' || curTool === 'tnt' || curTool === 'c4');
     const hp = wantGhost && game.pick?.piece && game.pick.piece.state === 0 ? game.pick.piece : null;
-    if (hp !== game._lastHoverPiece) {
+    const hpStanding = hp?.b ? hp.b.standing : -1;
+    if (hp !== game._lastHoverPiece || hpStanding !== game._lastHoverStanding) {
       game._lastHoverPiece = hp;
+      game._lastHoverStanding = hpStanding;
       if (hp && hp.b && hp.b.pieces.length <= 260) {
         const pred = predictRemoval(hp.b, hp);
         game._predMode = pred.mode;
@@ -577,7 +588,7 @@ export const game: any = {
     sun.target.position.set(f.x, 0, f.z);
     const sc = sun.shadow.camera;
     if (Math.abs(sc.right - S) > S * 0.06) { sc.left = -S; sc.right = S; sc.top = S; sc.bottom = -S; sc.near = 10; sc.far = 1600; sc.updateProjectionMatrix(); }
-    void _sky; void _warmSky;
+    // sun/sky managed by atmosphere.apply() + atmosphere.update()
   },
   // adaptive quality with hysteresis + frame metrics
   perf(rawDt, ms) {
