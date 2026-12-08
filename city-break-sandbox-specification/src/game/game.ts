@@ -35,11 +35,18 @@ import {
   snapToShadowTexel, verifyEngineConstants, formatBootBanner, evaluateMassGateQ1,
   heatField, settleCamera, disposalLedger, FrameStatsRing,
 } from './v6';
+import { POST_GRADE_GLSL, POST_BLOOM_DOWN_GLSL, POST_BLOOM_UP_GLSL } from './glslLoader';
+import { fieldAtlas, halfResStructure } from './shaderAtlas';
 
 const _ray = new THREE.Raycaster();
 const _zero = new THREE.Vector3();
 
-// v6.0 Part II 2.5 & Part III 3.8: Single-pass 5-parameter Grade shader + anti-banding dither (Defect #12)
+// v6.5 Part XI / Appendix A: Canonical /shaders/post/grade.glsl (5-parameter filmic grade + anti-banding dither)
+// Also exposes Karis 13-tap bloom_down & 9-tap tent bloom_up sources for inspection/audit.
+export const BLOOM_ATLAS_SHADERS = {
+  downsample: POST_BLOOM_DOWN_GLSL,
+  upsample:   POST_BLOOM_UP_GLSL,
+};
 // Pass order contract (C-22): RenderPass -> UnrealBloomPass -> GradePass -> OutputPass (STRICTLY LAST)
 const GradeShader = {
   uniforms: {
@@ -54,52 +61,7 @@ const GradeShader = {
     uTime:       { value: 0.0 },
   },
   vertexShader: 'varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
-  fragmentShader: `
-    uniform sampler2D tDiffuse;
-    uniform float uExposure;
-    uniform float uContrast;
-    uniform float uSaturation;
-    uniform float uVig;
-    uniform float uGrain;
-    uniform float uShimmer;
-    uniform float uTime;
-    uniform float uThermal;
-    varying vec2 vUv;
-    float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233)))*43758.5453); }
-    void main(){
-      vec2 uv = vUv;
-      // Subtle vertical heat refraction above ground on high tier when fires burn nearby
-      if (uShimmer > 0.001) {
-        float band = smoothstep(0.0, 0.35, uv.y) * (1.0 - smoothstep(0.45, 0.9, uv.y));
-        uv.x += sin(uv.y * 52.0 - uTime * 7.5) * uShimmer * band * 0.0014;
-      }
-      vec4 c = texture2D(tDiffuse, clamp(uv, 0.001, 0.999));
-      if (uThermal > 0.001) {
-        float l = dot(c.rgb, vec3(0.299,0.587,0.114));
-        l = clamp(pow(l, 0.6) * 0.9 + max(0.0, max(c.r - c.b, 0.0)) * 0.9, 0.0, 1.5);
-        vec3 t = vec3(0.0);
-        t = mix(vec3(0.02,0.0,0.12), vec3(0.45,0.0,0.55), smoothstep(0.0,0.25,l));
-        t = mix(t, vec3(0.95,0.25,0.05), smoothstep(0.25,0.6,l));
-        t = mix(t, vec3(1.0,0.9,0.25), smoothstep(0.6,0.9,l));
-        t = mix(t, vec3(1.0), smoothstep(0.9,1.4,l));
-        c.rgb = mix(c.rgb, t, uThermal);
-      } else {
-        // 5-parameter filmic grade: exposure, contrast around mid-grey, saturation, vignette, grain
-        c.rgb *= uExposure;
-        c.rgb = max(vec3(0.0), (c.rgb - 0.18) * uContrast + 0.18);
-        float lum = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
-        c.rgb = mix(vec3(lum), c.rgb, uSaturation);
-      }
-      vec2 q = vUv - 0.5;
-      float v = 1.0 - dot(q, q) * 0.65 * uVig;
-      c.rgb *= clamp(v, 0.35, 1.0);
-      // Dust-scaled subtle film grain + 8-bit anti-banding triangular dither (Defect #12)
-      float n1 = h(gl_FragCoord.xy + uTime * 17.3);
-      float n2 = h(gl_FragCoord.xy * 1.13 - uTime * 13.7);
-      float tri = n1 - n2;
-      c.rgb += tri * (uGrain * uVig * 0.55 + (1.0 / 255.0));
-      gl_FragColor = vec4(max(vec3(0.0), c.rgb), c.a);
-    }`,
+  fragmentShader: POST_GRADE_GLSL,
 };
 
 export const game: any = {
@@ -183,12 +145,31 @@ export const game: any = {
         aaPath = 'fallback-u8-no-msaa';
         rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.UnsignedByteType, samples: 0 });
       }
+      // Attach scene depth texture when non-MSAA so dust.glsl can perform soft-depth silhouette fade
+      if (isWebGL2 && rt.samples === 0) {
+        const dt = new THREE.DepthTexture(4, 4);
+        dt.type = THREE.UnsignedIntType;
+        rt.depthTexture = dt;
+        fx.uniforms.uDepthTex.value = dt;
+        fx.uniforms.uHasDepth.value = 1.0;
+      }
       game.rt = disposalLedger.track(rt, 'composer-main-rt');
       const composer = new EffectComposer(renderer, rt);
       // Pass 1: Scene render
       composer.addPass(new RenderPass(scene, camera));
       // Pass 2: 2-mip bloom (threshold 0.92 so only stage 3-4 fire & bright sky bloom)
+      // Wire canonical /shaders/post/bloom_down.glsl (13-tap Karis) & /shaders/post/bloom_up.glsl (9-tap tent)
       game.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.28, 0.45, 0.92);
+      if (game.bloom.materialHighPassFilter) {
+        game.bloom.highPassUniforms.uTexelSize = { value: new THREE.Vector2(1 / 640, 1 / 360) };
+        game.bloom.materialHighPassFilter.fragmentShader = POST_BLOOM_DOWN_GLSL;
+        game.bloom.materialHighPassFilter.needsUpdate = true;
+      }
+      if (game.bloom.compositeMaterial) {
+        game.bloom.compositeMaterial.uniforms.uBaseTexel = { value: new THREE.Vector2(1 / 640, 1 / 360) };
+        game.bloom.compositeMaterial.fragmentShader = POST_BLOOM_UP_GLSL;
+        game.bloom.compositeMaterial.needsUpdate = true;
+      }
       composer.addPass(game.bloom);
       // Pass 3: Single-pass 5-param Grade + anti-banding dither (+ optional thermal mode)
       game.post = new ShaderPass(GradeShader);
@@ -235,6 +216,7 @@ export const game: any = {
     } catch { /* ignore during teardown */ }
     if (game.reticle) { disposalLedger.release(game.reticle.geometry); disposalLedger.release(game.reticle.material); game.reticle = null; }
     if (game.composer && game.composer.dispose) { game.composer.dispose(); game.composer = null; }
+    halfResStructure.dispose();
     if (game.rt) { disposalLedger.release(game.rt); game.rt = null; }
     // C-24: Release every remaining tracked dynamic geometry / material / RT
     disposalLedger.disposeAll();
@@ -251,6 +233,14 @@ export const game: any = {
     game.composer.setPixelRatio(pr); game.composer.setSize(w, h);
     G.camera.aspect = w / Math.max(1, h); G.camera.updateProjectionMatrix();
     G.pixH = h * pr;
+    const pw = Math.max(1, Math.round(w * pr));
+    const ph = Math.max(1, Math.round(h * pr));
+    if (fx.uniforms?.uInvRes) fx.uniforms.uInvRes.value.set(1 / pw, 1 / ph);
+    if (game.bloom?.highPassUniforms?.uTexelSize) game.bloom.highPassUniforms.uTexelSize.value.set(1 / pw, 1 / ph);
+    if (game.bloom?.compositeMaterial?.uniforms?.uBaseTexel) {
+      game.bloom.compositeMaterial.uniforms.uBaseTexel.value.set(2 / pw, 2 / ph);
+    }
+    halfResStructure.resize(pw, ph);
   },
   applySettings() {
     const s = ui.get().settings; G.settings = s;
@@ -308,6 +298,7 @@ export const game: any = {
     }
     if (G.scene) atmosphere.apply(s.tod || 'overcast', s.weather || 'clear', G.scene, game.sun, game.hemi, G.renderer, game.bloom);
     if (fx.uniforms?.uSunDir) fx.uniforms.uSunDir.value.copy(atmosphere.sunDir);
+    if (fx.uniforms?.uExposureScale) fx.uniforms.uExposureScale.value = W.uniforms.uExposureScale.value;
     game.resize();
     document.documentElement.style.setProperty('--feed-size', s.feedSize + 'px');
   },
@@ -323,6 +314,7 @@ export const game: any = {
   setDebugView(id: number) {
     const next = ui.get().debugView === id ? 0 : id;
     W.uniforms.uDebugView.value = next;
+    if (fx.uniforms?.uDebugView) fx.uniforms.uDebugView.value = next;
     if (next > 0) syncStructureBuffer(true);
     ui.set({ debugView: next });
   },
@@ -540,21 +532,22 @@ export const game: any = {
       }
       if (scr !== 'none') return;
       if (k === 'Space' && tag === 'BUTTON') return;
-      if (['Space', 'ArrowUp', 'ArrowDown', 'Tab', 'F1', 'F2', 'F3', 'F4', 'F6', 'F7', 'F8', 'F9', 'Backspace'].includes(k)) e.preventDefault();
+      if (['Space', 'ArrowUp', 'ArrowDown', 'Tab', 'F1', 'F2', 'F3', 'F4', 'F6', 'F7', 'F8', 'F9', 'F10', 'Backspace'].includes(k)) e.preventDefault();
       if (k === 'F5' && !e.ctrlKey && !e.metaKey) e.preventDefault();
       I.keys.add(k);
       if (e.repeat) return;
       if (k === 'Tab') { setCutaway(true); ui.set({ cutaway: true }); game._lastHoverPiece = undefined; return; }
       if (k === 'F1') { if (e.shiftKey) ui.set({ showDebug: !ui.get().showDebug }); else ui.set({ showPerf: !ui.get().showPerf }); return; }
       if (k === 'F2') { ui.set({ showStruct: !ui.get().showStruct }); return; }
-      // v6.0 Part III 3.10: Six instant shader debug views (F3-F8) reading single-writer Structure Buffer
+      // v6.5 Part XIII: Eight instant shader debug views (F3-F10)
       if (k === 'F3') { if (e.shiftKey) game.toggleRefCube(); else game.setDebugView(1); return; }
       if (k === 'F4') { if (e.shiftKey) game.toggleAudit(); else game.setDebugView(2); return; }
       if (k === 'F5' && !e.ctrlKey && !e.metaKey) { game.setDebugView(3); return; }
       if (k === 'F6') { game.setDebugView(4); return; }
       if (k === 'F7') { game.setDebugView(5); return; }
       if (k === 'F8') { game.setDebugView(6); return; }
-      if (k === 'F9') { ui.set({ showDebug: !ui.get().showDebug }); return; }
+      if (k === 'F9') { if (e.shiftKey) ui.set({ showDebug: !ui.get().showDebug }); else game.setDebugView(7); return; }
+      if (k === 'F10') { game.setDebugView(8); return; }
       if (pvt.v && pvt.key(k)) return;
       if (k === 'KeyG') { game.detonate(); return; }
       if (k === 'KeyZ') { game.toggleSlow(); return; }
@@ -657,8 +650,17 @@ export const game: any = {
       // Thermal clock runs strictly on RAW dt (100 ms fixed accumulator, catch-up clamped to 0.50 s)
       guardedTick('thermal', () => {
         if (scr === 'none') updateThermal(CLOCK.raw);
-        // R2: 64x64 Heat Field DataTexture updated strictly every 200 ms on raw dt
-        heatField.step(CLOCK.raw, f.x, f.z, getThermalEmitters());
+        const ems = getThermalEmitters();
+        // R2 + v6.5 Field Atlas: 64x64 RGBA8 textures updated strictly every 200 ms (5 Hz) on raw dt
+        heatField.step(CLOCK.raw, f.x, f.z, ems);
+        const wm = G.weatherMods || { rain: 0, wind: 0 };
+        fieldAtlas.step(CLOCK.raw, f.x, f.z, ems, {
+          rain: wm.rain,
+          windX: (wm.wind || 1.2) * 0.85,
+          windZ: (wm.wind || 1.2) * 0.42,
+          aftermath: fx.aftermath,
+          awake: W.awake,
+        });
       });
       guardedTick('pieces', () => { updatePieces(dt); updateDestruct(); });
       guardedTick('atmo', () => atmosphere.update(dt, f, fx, (bx, bz) => weapons.lightning(bx, 1, bz, 48, 'lightning', 8, 22, 1.3)));
@@ -692,9 +694,10 @@ export const game: any = {
     }
     const fl = document.getElementById('flash'); if (fl) fl.style.opacity = String(Math.min(1, G.flash || 0));
     // thermal crossfade (300 ms) + dust-scaled grain + high-tier subtle thermal air shimmer
+    // Law 3: uTime in post/grade.glsl MUST track CLOCK.sim so paused frames have 0 animated noise/shimmer!
     game.thermalV = clamp(game.thermalV + ((G.thermal ? 1 : 0) - game.thermalV) * (1 - Math.exp(-CLOCK.raw / 0.1)), 0, 1);
     game.post.uniforms.uThermal.value = game.thermalV;
-    game.post.uniforms.uTime.value = CLOCK.now % 1000;
+    game.post.uniforms.uTime.value = CLOCK.sim % 1000;
     const dustNorm = clamp((fx.dustP?.alive || 0) / 1400, 0, 1);
     game.post.uniforms.uGrain.value = ui.get().settings.reducedMotion ? 0 : (0.018 + dustNorm * 0.032);
     const isHigh = QUALITY_TIERS[game.tierIdx]?.name === 'high';

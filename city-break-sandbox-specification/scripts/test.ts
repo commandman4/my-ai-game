@@ -1564,6 +1564,154 @@ function stepFrames(n: number, dt = 1 / 60) {
     assert.ok(sum.p99Ms >= 35);
   });
 
+  // ==========================================================================
+  // v6.5 THE SHADER ATLAS — DEDICATED REGRESSION & CONTRACT GATES (G1..G7)
+  // ==========================================================================
+  await test('v6.5 Law 1 & Appendix A: all 17 /shaders/*.glsl files carry SERVES header, ASCII-only, and sole DECORATIVE exception', async () => {
+    const { verifyShaderAtlasLaws, SHADER_LEDGER, SIM_NUMBERS_V65 } = await import('../src/game/shaderAtlas');
+    const rep = verifyShaderAtlasLaws();
+    assert.equal(rep.ok, true, `Shader Atlas Law 1 failed: ${rep.violations.join('; ')}`);
+    assert.equal(rep.filesChecked, 17, 'must verify all 17 canonical /shaders/**/*.glsl files');
+    assert.deepEqual(rep.decorativeFiles, ['glas.glsl'], 'glas.glsl must be the ONLY decorative shader');
+    assert.equal(SIM_NUMBERS_V65.length, 11, 'closed 11-number simulation input contract N1..N11');
+    // Verify per-material fetch budget caps from Part XII
+    const byId = Object.fromEntries(SHADER_LEDGER.map((e) => [e.id, e]));
+    assert.equal(byId.conc.maxFetches, 5);
+    assert.equal(byId.masn.maxFetches, 6);
+    assert.equal(byId.stel.maxFetches, 6);
+    assert.equal(byId.glas.maxFetches, 4);
+    assert.equal(byId.tmbr.maxFetches, 5);
+    assert.equal(byId.dust.maxFetches, 9);
+    assert.equal(byId.deca.maxFetches, 3);
+    assert.equal(byId.embr.maxFetches, 1);
+    assert.equal(byId.sky.maxFetches, 0);
+  });
+
+  await test('v6.5 Part III: 512x512 RGBA8 Noise Atlas, 64x64 5Hz Field Atlas, Half-Res 9-tap Upsample & 128-face EnvCube', async () => {
+    const {
+      getNoiseAtlas, fieldAtlas, halfResStructure, ENV_CUBE_FACE_SIZE, STRUCTURE_BUFFER_READERS,
+    } = await import('../src/game/shaderAtlas');
+    const noise = getNoiseAtlas();
+    assert.equal(noise.size, 512);
+    assert.equal(noise.byteLength, 512 * 512 * 4, 'Noise Atlas must be 512x512 RGBA8 (1 MB)');
+    // Verify non-trivial R/G/B/A channels
+    let rSum = 0, gSum = 0, bSum = 0, aSum = 0;
+    for (let i = 0; i < 4096; i += 4) {
+      rSum += noise.data[i]; gSum += noise.data[i + 1]; bSum += noise.data[i + 2]; aSum += noise.data[i + 3];
+    }
+    assert.ok(rSum > 0 && gSum > 0 && bSum > 0 && aSum > 0, 'all 4 RGBA noise channels must be populated');
+
+    // FieldAtlas 64x64 5 Hz (200 ms) update cadence + heat/smoke/wind/moisture channels
+    fieldAtlas.reset();
+    assert.equal(fieldAtlas.size, 64);
+    assert.equal(fieldAtlas.step(0.10, 0, 0, [{ x: 10, y: 2, z: -10, piece: { temp: 760 } }], { rain: 0.7, windX: 5.0 }), false, 'must skip < 200 ms');
+    assert.equal(fieldAtlas.step(0.11, 0, 0, [{ x: 10, y: 2, z: -10, piece: { temp: 760 } }], { rain: 0.7, windX: 5.0 }), true, 'must step at >= 200 ms (5 Hz)');
+    const hotSample = fieldAtlas.sampleWorld(10, -10);
+    const farSample = fieldAtlas.sampleWorld(240, 240);
+    assert.ok(hotSample.heat > 0.35, `expected heat at emitter > 0.35, got ${hotSample.heat}`);
+    assert.ok(hotSample.smoke > 0.2, `expected smoke at emitter > 0.2, got ${hotSample.smoke}`);
+    assert.ok(farSample.moisture > hotSample.moisture, 'active fire must locally evaporate rain moisture');
+    assert.ok(Math.abs(farSample.windX - 5.0) < 0.5, `wind X channel mismatch: ${farSample.windX}`);
+
+    // Half-res structure pipeline (1 writer, 4 readers, 9-tap bilateral upsample) + 128-face env cube
+    halfResStructure.resize(1920, 1080);
+    assert.equal(halfResStructure.width, 960);
+    assert.equal(halfResStructure.height, 540);
+    assert.equal(STRUCTURE_BUFFER_READERS.length, 4);
+    assert.equal(ENV_CUBE_FACE_SIZE, 128);
+  });
+
+  await test('v6.5 Part IV & IX: baked aEdgeDist bevel, macro break-face, & disjoint 10cm..3m end-origin MesoDecalPool (<=2000) + Reverser sync', async () => {
+    const { mesoDecals, MESO_DECAL_CAP, MESO_MIN_M, MESO_MAX_M } = await import('../src/game/shaderAtlas');
+    const { takeSnapshot, restoreSnapshot } = await import('../src/game/pieces');
+    const { damagePiece } = await import('../src/game/destruct');
+    fullReset();
+    assert.ok(W.boxMesh.geometry.attributes.aEdgeDist, 'box geometry must bake aEdgeDist attribute');
+    assert.ok(W.cylMesh.geometry.attributes.aEdgeDist, 'cylinder geometry must bake aEdgeDist attribute');
+    assert.ok(W.boxMesh.geometry.attributes.aSimAux, 'box geometry must carry aSimAux attribute');
+    assert.equal(MESO_DECAL_CAP, 2000);
+    assert.ok(mesoDecals.mesh && G.scene.children.includes(mesoDecals.mesh), 'meso decal InstancedMesh must reside in scene');
+
+    // Clamp strictly to [0.10 m .. 3.00 m] so Micro (<10 cm) & Macro (>3 m) never double-draw
+    const idx = mesoDecals.spawn({
+      x: 5, y: 2, z: 5, nx: 0, ny: 0, nz: 1, gradX: 0.4, gradY: 1.0, gradZ: 0,
+      widthM: 0.02, lengthM: 9.5, variant: 0, severity: 0.8,
+    });
+    assert.equal(idx, 0);
+    const m = new THREE.Matrix4();
+    const pos = new THREE.Vector3(), quat = new THREE.Quaternion(), scl = new THREE.Vector3();
+    mesoDecals.mesh!.getMatrixAt(0, m);
+    m.decompose(pos, quat, scl);
+    assert.ok(Math.abs(scl.x - MESO_MIN_M) < 1e-4, `width must clamp >= 0.10m, got ${scl.x}`);
+    assert.ok(Math.abs(scl.y - MESO_MAX_M) < 1e-4, `length must clamp <= 3.00m, got ${scl.y}`);
+
+    // Law 2: Reverser clears damage decals when rewinding pristine snapshot
+    fullReset();
+    assert.equal(mesoDecals.activeCount, 0);
+    takeSnapshot();
+    const b = W.buildings.find((q: any) => q.contractTag === 'two_charges');
+    const p = b.pieces.find((q: any) => q.state === 0 && !q.indestructible);
+    damagePiece(p, p.tough * 0.45, 'test', p.cx, p.cy, p.cz, 0.2);
+    assert.ok(mesoDecals.activeCount >= 1, 'sub-fracture structural hit must stamp meso decal');
+    restoreSnapshot();
+    assert.equal(mesoDecals.activeCount, 0, 'Reverser to pristine snapshot must clear meso decals (Law 2)');
+    fullReset();
+  });
+
+  await test('v6.5 Part V, VI, XIII & Law 3: BRDF grazing table, AO floor 0.35, 6-stop blackbody, F3-F10 views, Emissive Ownership & Pause Invariance', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { BRDF_GRAZING_TABLE, CONTACT_AO_FLOOR, BLACKBODY_RAMP_6, checkPauseInvariance } = await import('../src/game/shaderAtlas');
+    const { DEBUG_VIEWS, CLOCK } = await import('../src/game/v6');
+
+    assert.equal(CONTACT_AO_FLOOR, 0.35);
+    assert.equal(BRDF_GRAZING_TABLE.CONCRETE.grazing, 0.15);
+    assert.equal(BRDF_GRAZING_TABLE.STEEL.grazing, 0.90);
+    assert.equal(BRDF_GRAZING_TABLE.GLASS.grazing, 1.00);
+    assert.equal(BLACKBODY_RAMP_6.length, 6);
+    assert.equal(DEBUG_VIEWS.length, 9, 'OFF + F3..F10 = 9 entries');
+    assert.equal(DEBUG_VIEWS[6].key, 'F8');
+    assert.equal(DEBUG_VIEWS[7].key, 'F9');
+    assert.equal(DEBUG_VIEWS[8].key, 'F10');
+
+    // Compile piece shader hook and verify #ifdef DEBUG_FETCHES, dv == 7 (F9), dv == 8 (F10), cbBlackbody6, cbContactAO
+    const fakeShader = {
+      uniforms: {} as Record<string, any>,
+      vertexShader: '#include <common>\nvoid main(){\n#include <begin_vertex>\n}',
+      fragmentShader: '#include <common>\nvoid main(){\n#include <color_fragment>\n#include <roughnessmap_fragment>\n#include <metalnessmap_fragment>\n#include <emissivemap_fragment>\n#include <normal_fragment_maps>\n#include <opaque_fragment>\n}',
+    };
+    W.boxMesh.material.onBeforeCompile(fakeShader);
+    assert.ok(fakeShader.fragmentShader.includes('#define DEBUG_FETCHES 1'), 'DEBUG_FETCHES guard must be defined');
+    assert.ok(fakeShader.fragmentShader.includes('#ifdef DEBUG_FETCHES'), 'F8 must be guarded by #ifdef DEBUG_FETCHES');
+    assert.ok(fakeShader.fragmentShader.includes('dv == 7'), 'F9 Emissive Ownership branch required');
+    assert.ok(fakeShader.fragmentShader.includes('dv == 8'), 'F10 Overdraw branch required');
+    assert.ok(fakeShader.fragmentShader.includes('cbContactAO'), 'Contact AO floor 0.35 helper required');
+    assert.ok(fakeShader.fragmentShader.includes('cbBlackbody6'), '6-stop linear blackbody ramp required');
+
+    // Non-fire emissive audit across non-piece MeshStandardMaterials (must stay <= 0.20 for F9 Emissive Ownership)
+    const vehSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/game/vehicles.ts'), 'utf8');
+    const wepSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/game/weapons.ts'), 'utf8');
+    assert.ok(vehSrc.includes('emissiveIntensity: 0.18'), 'saucer dome non-fire emissive must be <= 0.20');
+    assert.ok(wepSrc.includes('emissiveIntensity: 0.18'), 'tunneler non-fire emissive must be <= 0.20');
+
+    // Law 3 Pause Invariance: advancing CLOCK at scale=0 leaves CLOCK.sim & piece/fx uTime unchanged
+    assert.equal(checkPauseInvariance(), true);
+    const simBefore = CLOCK.sim;
+    CLOCK.advance(0.033, 0);
+    updatePieces(0);
+    const cam = new THREE.PerspectiveCamera(50, 1, 1, 2600);
+    fx.update(0, cam, 720);
+    assert.equal(W.uniforms.uTime.value, simBefore, 'W.uniforms.uTime must freeze when paused');
+    assert.equal(fx.uniforms.uTime.value, simBefore, 'fx.uniforms.uTime must freeze when paused');
+
+    // Verify Karis 13-tap bloom_down, 9-tap tent bloom_up, ground & LOD1 debug view hooks are wired into the game
+    const { BLOOM_ATLAS_SHADERS } = await import('../src/game/game');
+    assert.ok(BLOOM_ATLAS_SHADERS.downsample.includes('cbKarisWeight'), 'bloom_down.glsl Karis weight must be wired');
+    assert.ok(BLOOM_ATLAS_SHADERS.upsample.includes('cbTent9'), 'bloom_up.glsl 9-tap tent filter must be wired');
+    assert.equal(typeof city.ground.material.onBeforeCompile, 'function', 'ground material must wire FieldAtlas & F3-F10 debug views');
+    assert.equal(typeof W.lodMesh.material.onBeforeCompile, 'function', 'LOD1 material must wire F3-F10 debug views');
+  });
+
   console.log(`\nALL ${passed} TESTS PASSED`);
   process.exit(0);
 })().catch((err) => {

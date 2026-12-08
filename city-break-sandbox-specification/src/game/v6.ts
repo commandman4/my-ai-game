@@ -15,8 +15,8 @@
 import * as THREE from 'three';
 import { ROLE } from './structure';
 
-export const V6_VERSION = '6.0';
-export const V6_CODENAME = 'THE WEIGHT AND THE LIGHT';
+export const V6_VERSION = '6.5';
+export const V6_CODENAME = 'THE SHADER ATLAS';
 
 // ---- C-20: SINGLE CANONICAL TIME SOURCE ----
 // RULE: Do NOT instantiate a second clock (`new THREE.Clock()` or independent Date.now accumulators)
@@ -732,9 +732,11 @@ export const DEBUG_VIEWS = [
   { id: 1, key: 'F3',  name: 'STRUCTURE', desc: 'R role colours + 2 Hz flash on unsupported pieces' },
   { id: 2, key: 'F4',  name: 'CONDITION', desc: 'G channel structural condition (white=1.0, black=0.0)' },
   { id: 3, key: 'F5',  name: 'ROOT DEPTH', desc: 'B channel hop count to ground (rainbow gradient)' },
-  { id: 4, key: 'F6',  name: 'DAMAGE', desc: 'A channel damage state (red intensity)' },
-  { id: 5, key: 'F7',  name: 'ALBEDO FLAT', desc: 'Unlit albedo only (value & contrast audit)' },
-  { id: 6, key: 'F8',  name: 'FETCH COUNT', desc: 'Texture fetch heat map (green<=4, amber=6, red>8)' },
+  { id: 4, key: 'F6',  name: 'DAMAGE', desc: 'A channel micro + meso + macro damage intensity' },
+  { id: 5, key: 'F7',  name: 'ALBEDO FLAT', desc: 'Unlit diffuse albedo only (value & contrast audit)' },
+  { id: 6, key: 'F8',  name: 'FETCH COUNT', desc: '#ifdef DEBUG_FETCHES budget heat map (green<=4, amber<=6, red>cap)' },
+  { id: 7, key: 'F9',  name: 'EMISSIVE OWNERSHIP', desc: 'Highlights emission >0.20 (amber=fire, cyan=sky, MAGENTA=illegal)' },
+  { id: 8, key: 'F10', name: 'OVERDRAW', desc: 'Fragment overdraw heat map (cool blue=1x -> hot white>=6x)' },
 ] as const;
 
 // ---- PART IX: 600-FRAME MEASUREMENT RING (median, p99, count > 33 ms) ----

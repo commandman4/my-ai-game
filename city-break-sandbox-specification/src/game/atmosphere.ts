@@ -6,6 +6,8 @@ import { G, rnd, clamp } from './core';
 import { W } from './pieces';
 import { city } from './city';
 import { CLOCK, disposalLedger } from './v6';
+import { SKY_GLSL } from './glslLoader';
+import { ENV_CUBE_FACE_SIZE, createHeadlessEnvCube } from './shaderAtlas';
 
 // Backward-compatible 3 classic TOD presets (dawn / noon / dusk)
 export const TOD_PRESETS: Record<string, any> = {
@@ -127,36 +129,14 @@ export const WEATHER_MODS: Record<string, any> = {
   storm: { rain: 1.0, fogMul: 1.9, sunMul: 0.46, dustDragMul: 2.4, dustLifeMul: 0.48, fireSpreadMul: 0.2, teslaMul: 1.85, teslaRangeMul: 1.65, wind: 11.0 },
 };
 
-const SKY_VERT = `
+const SKY_VERT = `// SERVES: N11 timeOfDay01 (analytic sky dome vertex)
 varying vec3 vDir;
 void main() {
   vDir = normalize(position);
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
 }`;
 
-const SKY_FRAG = `
-uniform vec3 uZenith;
-uniform vec3 uHorizon;
-uniform vec3 uGround;
-uniform vec3 uSunDir;
-uniform vec3 uSunCol;
-uniform float uOvercast;
-varying vec3 vDir;
-void main() {
-  vec3 d = normalize(vDir);
-  float h = d.y;
-  vec3 sky = h >= 0.0
-    ? mix(uHorizon, uZenith, pow(clamp(h, 0.0, 1.0), 0.52))
-    : mix(uHorizon, uGround, pow(clamp(-h, 0.0, 1.0), 0.45));
-  // Soft atmospheric Mie glow around sun
-  float sd = max(dot(d, normalize(uSunDir)), 0.0);
-  float glow = pow(sd, 12.0) * 0.28 + pow(sd, 180.0) * 1.1;
-  sky += uSunCol * glow * (1.0 - uOvercast * 0.78);
-  // Subtle overcast wash for rain/storm
-  float lum = dot(sky, vec3(0.299, 0.587, 0.114));
-  sky = mix(sky, vec3(lum * 0.68, lum * 0.72, lum * 0.78), uOvercast * 0.62);
-  gl_FragColor = vec4(sky, 1.0);
-}`;
+const SKY_FRAG = SKY_GLSL;
 
 const _cZ = new THREE.Color(), _cH = new THREE.Color(), _cG = new THREE.Color(), _cF = new THREE.Color();
 
@@ -164,6 +144,8 @@ export const atmosphere: any = {
   dome: null as THREE.Mesh | null,
   uniforms: null as any,
   envRT: null as THREE.WebGLRenderTarget | null,
+  envCubeRT: null as THREE.WebGLCubeRenderTarget | null,
+  envFaceSize: ENV_CUBE_FACE_SIZE,
   tod: 'overcast',
   weather: 'clear',
   rainLevel: 0,
@@ -189,6 +171,7 @@ export const atmosphere: any = {
       uSunDir: { value: atmosphere.sunDir.clone() },
       uSunCol: { value: new THREE.Color(p.sunColor) },
       uOvercast: { value: p.overcastBase || 0 },
+      uDebugView: W.uniforms.uDebugView,
     };
     const mat = disposalLedger.track(new THREE.ShaderMaterial({
       vertexShader: SKY_VERT,
@@ -212,11 +195,13 @@ export const atmosphere: any = {
 
     if (renderer) {
       atmosphere.rebuildEnv(scene, renderer, p, null, false, true);
+    } else if (!scene.environment) {
+      scene.environment = createHeadlessEnvCube();
     }
     G.weatherMods = atmosphere.getMods();
   },
 
-  // Part III 3.6: Triggered environment field (<= 4 refreshes / min)
+  // Part III 3.6 & v6.5 Part III: 128-face environment cube + PMREM (<= 4 refreshes / min)
   // Includes sky gradient, sun, 4 nearest tall building silhouettes, and nearby fire glow (< 200 m).
   rebuildEnv(
     scene: THREE.Scene,
@@ -245,6 +230,7 @@ export const atmosphere: any = {
           uSunDir: { value: atmosphere.sunDir.clone() },
           uSunCol: { value: new THREE.Color(preset.sunColor) },
           uOvercast: { value: clamp((preset.overcastBase || 0) + atmosphere.getMods().rain * 0.75, 0, 1) },
+          uDebugView: { value: 0 },
         },
         side: THREE.BackSide,
         depthWrite: false,
@@ -290,7 +276,20 @@ export const atmosphere: any = {
         envScene.add(mesh);
       }
 
-      const rt = pmrem.fromScene(envScene, 0.04);
+      // Render 128x128 6-face environment cube (v6.5 Part III: 128-face envCube) then prefilter via PMREM
+      if (!atmosphere.envCubeRT) {
+        atmosphere.envCubeRT = disposalLedger.track(
+          new THREE.WebGLCubeRenderTarget(ENV_CUBE_FACE_SIZE, {
+            format: THREE.RGBAFormat,
+            generateMipmaps: true,
+            minFilter: THREE.LinearMipmapLinearFilter,
+          }),
+          'v65-env-cube-128',
+        );
+      }
+      const cubeCam = new THREE.CubeCamera(0.5, 120, atmosphere.envCubeRT);
+      cubeCam.update(renderer, envScene);
+      const rt = pmrem.fromCubemap(atmosphere.envCubeRT.texture);
       if (atmosphere.envRT) disposalLedger.release(atmosphere.envRT);
       atmosphere.envRT = disposalLedger.track(rt, 'env-pmrem-rt');
       scene.environment = rt.texture;
@@ -368,6 +367,7 @@ export const atmosphere: any = {
       hemi.intensity = p.hemiIntensity * (1 - wm.rain * 0.25);
     }
     if (renderer) renderer.toneMappingExposure = p.exposure;
+    W.uniforms.uExposureScale.value = 1 / Math.max(0.5, p.exposure || 1);
     if (bloom) bloom.strength = p.bloomStrength;
     if (changed && renderer && scene) atmosphere.rebuildEnv(scene, renderer, p, G.focus, false, true);
     void _cH; void _cG;
@@ -402,6 +402,7 @@ export const atmosphere: any = {
 
   dispose() {
     if (atmosphere.envRT) { disposalLedger.release(atmosphere.envRT); atmosphere.envRT = null; }
+    if (atmosphere.envCubeRT) { disposalLedger.release(atmosphere.envCubeRT); atmosphere.envCubeRT = null; }
     if (atmosphere.dome) {
       disposalLedger.release(atmosphere.dome.geometry);
       disposalLedger.release(atmosphere.dome.material);

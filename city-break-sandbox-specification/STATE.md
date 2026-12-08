@@ -1,26 +1,28 @@
 STATE.md - CURRENT CANONICAL PROJECT STATE
 ==========================================
 
-Updated: 2026-12-07T05:44:44Z
-Branch: arena/8fbbbf7f-my-ai-game
+Updated: 2026-12-08T14:40:00Z
+Version: v6.5.0 — The Shader Atlas
+Branch: arena/f7d1c775-my-ai-game
 Deliverable: city-break-sandbox-specification/dist/index.html
-P1 Decision: integrate_into_v3 (retained 3.24 km^2 world + integrated v5.0 spine)
+P1 Decision: integrate_into_v3 (retained 3.24 km^2 world + v5.0 structural spine + v6.0 mass/light + v6.5 Shader Atlas)
 
 LADDER POSITION
-- Completed (MEASURED in headless Node): M0, M1, M2 (G1), M3 (C2), M4 (G2), M6, M7 (numeric), M8, M9 docs
-- Open (requires human browser viewer): M5 / Gate G3 (silent visual naming), Gate G4 (fresh human contract read), Gate G5 browser sign-off
+- Completed (MEASURED in headless Node): v5.0 M0-M9, v6.0 Q1/Q5/Part IX CPU, v6.5 G1-G5 (static/CPU/WASM) + 17-file `/shaders/` atlas
+- Open (requires real WebGL2 GPU browser + human viewer): v6.5 G6 (GPU ms budgets), G7 / v6.0 Q2-GPU / Q3 / Q4 / F3-F10 visual sign-off
 - Gated / Out of Scope: Volume 4 Mythic Layer (P4)
 
 WORLD & BUNDLE NUMBERS
 - Buildings: 1,367 (incl. 5 Proving Yard structures inside Downtown block 3,2)
 - Pieces:    17,089 (roles: COL=985 WALL=8863 SLAB=5623 CORE=166 FRM=1452)
-- Colliders: 8,609 initial static (8,669 w/ 60 traffic vehicles)
+- Shaders:   17 canonical `/shaders/**/*.glsl` files (`16` `// SERVES:`, `1` `// DECORATIVE: rain on window`)
+- Atlases:   `512x512` RGBA8 Noise Atlas (`1.00 MB`) + `64x64` 5 Hz Field Atlas + `2,000` Meso Decal Pool (`10 cm..3 m`) + `128`-face EnvCube
+- Colliders: 8,609 initial static (8,669 w/ 60 traffic vehicles), scene children = 137
 - Gravity:   -9.81 m/s^2
-- Bundle:    5,400.78 kB raw / 1,953.96 kB gzip (70 modules, 0 external URLs)
-- Tests:     39/39 PASS | sim PASS | sim:all PASS | sim:resets 100/100 PASS
+- Bundle:    5,705.69 kB raw / 2,044.83 kB gzip (90 modules, 0 external URLs)
+- Tests:     61/61 PASS | sim:all PASS | sim:resets 10/10 PASS | bench:v6 CPU median 2.36 ms (p99 15.18 ms)
 - Audit:     0 / 0 offenders (initial window & full promoteAll)
-- Constitutional caps: awake peak 1146 <= 1200 | emitters <= 24 | cascade gen <= 3
+- Constitutional caps: awake peak <= 1200 | emitters <= 24 | cascade gen <= 3 | meso decals <= 2000
 
 NEXT ACTION
-Human opens local live preview (:4173) to run the Section 6 browser checklist
-in SESSION_REPORT.md (G3 silent visual mode check, G4 contract brief read, Web Audio ear check).
+Open live WebGL2 preview to verify F3-F10 Shader Atlas debug views (`F8` Fetch Count, `F9` Emissive Ownership zero-magenta, `F10` Overdraw) and run human visual gates Q3/Q4/G7.

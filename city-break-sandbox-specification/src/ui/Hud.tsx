@@ -107,14 +107,21 @@ export function TopBar() {
   const bridges = useUI((s) => s.bridgesIntact ?? 7);
   const respStage = useUI((s) => s.responderStage || 0);
   const snapshots = useUI((s) => s.snapshots || 0);
+  const debugView = useUI((s) => s.debugView || 0);
   const ch = useUI((s) => s.challenge);
   const todLabel = tod === 'overcast' ? 'Overcast' : tod === 'noon' ? 'Hard Sun' : tod === 'dusk' ? 'Low Sun' : tod === 'night' ? 'Night' : 'Dawn';
   const wxLabel = weather === 'storm' ? 'Storm' : weather === 'rain' ? 'Rain' : 'Clear';
+  const dvLabel = debugView > 0 ? `${DEBUG_VIEWS[debugView]?.key} ${DEBUG_VIEWS[debugView]?.name}` : 'Atlas';
+  const cycleAtlasView = () => {
+    const next = (debugView + 1) % DEBUG_VIEWS.length;
+    if (next === 0) game.setDebugView(debugView);
+    else game.setDebugView(next);
+  };
   return (
     <>
       <div className="fixed left-2 right-2 top-2 z-20 flex items-start gap-2 pointer-events-none flex-wrap">
         <div className="glass rounded-xl px-3 sm:px-4 py-2 pointer-events-none">
-          <div className="text-[10px] uppercase tracking-widest text-slate-400">Estimated damage · 3.24 km²</div>
+          <div className="text-[10px] uppercase tracking-widest text-slate-400">Estimated damage · 3.24 km² · v6.5</div>
           <Money value={damage} className="text-2xl sm:text-3xl font-black text-orange-400 tabular-nums leading-none" />
           <div className="text-[11px] text-slate-300 mt-1 tabular-nums">
             Session <Money value={sessionDamage} /> · {sessionBuildings} bldgs · {sessionVehicles} veh · {bridges}/7 bridges
@@ -126,6 +133,7 @@ export function TopBar() {
           <button className={'hud-btn ' + (slowmo ? 'on' : '')} onClick={() => game.toggleSlow()} title="Slow motion (Z)">Slow-mo</button>
           <button className="hud-btn" onClick={() => game.cycleTod()} title="Cycle Overcast / Hard Sun / Low Sun / Night (V)">{todLabel}</button>
           <button className={'hud-btn ' + (weather !== 'clear' ? 'on' : '')} onClick={() => game.cycleWeather()} title="Cycle Clear / Rain / Storm (U) — Rain boosts Tesla!">{wxLabel}</button>
+          <button className={'hud-btn ' + (debugView > 0 ? 'on' : '')} onClick={cycleAtlasView} title="Cycle Shader Atlas Debug Views F3–F10">{dvLabel}</button>
           {c4 > 0 && <button className="hud-btn on" onClick={() => game.detonate()}>Detonate ({c4})</button>}
           {snapshots > 0 && <button className="hud-btn" onClick={() => game.selectTool('reverser')} title="Rewind last destruction snapshot">Undo ({snapshots})</button>}
           <button className={'hud-btn ' + (ch ? 'on' : '')} onClick={() => game.setScreen('challenges')}>Challenges</button>
@@ -229,9 +237,19 @@ export function Debug() {
         </div>
       )}
       {dvInfo && (
-        <div className="fixed top-[50px] left-1/2 -translate-x-1/2 z-30 bg-black/85 border border-amber-400/50 rounded-lg px-3 py-1 text-[10px] font-mono tracking-wider flex items-center gap-2 pointer-events-auto">
-          <span className="text-amber-300 font-bold">{dvInfo.key} {dvInfo.name}</span>
-          <span className="text-slate-300 hidden sm:inline">{dvInfo.desc}</span>
+        <div className="fixed top-[50px] left-1/2 -translate-x-1/2 z-30 bg-black/85 border border-amber-400/50 rounded-lg px-3 py-1 text-[10px] font-mono tracking-wider flex items-center gap-1.5 flex-wrap justify-center pointer-events-auto max-w-[96vw]">
+          <span className="text-amber-300 font-bold mr-1">{dvInfo.key} {dvInfo.name}</span>
+          <span className="text-slate-300 hidden md:inline mr-1">{dvInfo.desc}</span>
+          {[1, 2, 3, 4, 5, 6, 7, 8].map((id) => (
+            <button
+              key={id}
+              className={`px-1.5 py-0.5 rounded border text-[9px] ${debugView === id ? 'border-amber-400 bg-amber-400/20 text-amber-200 font-bold' : 'border-white/15 text-slate-300 hover:text-white'}`}
+              onClick={() => game.setDebugView(id)}
+              title={`${DEBUG_VIEWS[id].key} ${DEBUG_VIEWS[id].name}`}
+            >
+              F{id + 2}
+            </button>
+          ))}
           <button className="text-slate-400 hover:text-white ml-1" onClick={() => game.setDebugView(debugView)} aria-label="Close debug view">[×]</button>
         </div>
       )}

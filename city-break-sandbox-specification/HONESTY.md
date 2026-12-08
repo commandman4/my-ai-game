@@ -1,7 +1,36 @@
 HONESTY.md - CLAIM TAXONOMY & UNVERIFIED ITEMS
 ==============================================
 
-Updated: 2026-12-07T18:10:00Z (v6.0 — The Weight and the Light)
+Updated: 2026-12-08T14:40:00Z (v6.5 — The Shader Atlas)
+
+0A. v6.5 SHADER ATLAS MEASURED CLAIMS & OPEN GATES (Rule P5 — see EVIDENCE/V6_BENCH.txt)
+- TypeScript typecheck (`tsc --noEmit`): 0 errors (strict TS across `v6.ts`, `shaderAtlas.ts`, `glslLoader.ts`, UI).
+- Canonical `/shaders/` file structure: 17 ASCII-only GLSL files (`shared.glsl`, `brdf.glsl`, `heat.glsl`, `field.glsl`,
+  `conc.glsl`, `masn.glsl`, `stel.glsl`, `glas.glsl`, `tmbr.glsl`, `dust.glsl`, `embr.glsl`, `deca.glsl`, `sky.glsl`,
+  `post/grade.glsl`, `post/bloom_up.glsl`, `post/bloom_down.glsl`, `post/upsample.glsl`), verified by `verifyShaderAtlasLaws()`:
+  16 files begin with `// SERVES:` and exactly 1 file (`glas.glsl`) carries `// DECORATIVE: rain on window` (Gate G1 PASS).
+- Per-shader texture fetch ceilings (Gate G2): `conc <= 5`, `masn <= 6`, `stel <= 6`, `glas <= 4`, `tmbr <= 5`,
+  `dust <= 9` (sole documented exception), `deca <= 3`, `embr <= 1`, `sky = 0`, guarded by `#ifdef DEBUG_FETCHES` in F8.
+- Shared textures & pools (Gate G3):
+  * `512x512` RGBA8 boot-generated Noise Atlas (`1.00 MB`, 0 runtime writes: R value, G Worley, B cellular ridge, A gradient).
+  * `64x64` RGBA8 Field Atlas updated strictly at 5 Hz (`200 ms` raw dt: R heat, G smoke, B wind, A moisture).
+  * `128`-face environment cube (`WebGLCubeRenderTarget(128)` + headless fallback cube, rate-limited `<= 4/min`).
+  * Half-res RGBA8 Structure Buffer target + 9-tap depth-aware bilateral `post/upsample.glsl` (`1` writer, `4` readers).
+  * Disjoint 3-scale damage: Micro (`<10 cm` fragment Worley craze), Meso (`10 cm..3 m` end-origin `MesoDecalPool <= 2,000`
+    oriented along root-depth gradient and cleared/resynced on Reverser), Macro (`>3 m` broken geometry + `aEdgeDist` 2 cm bevel).
+- Emissive Ownership & Pause Invariance (Gates G4 & G5 CPU/static):
+  * Non-fire emissive intensities audited & clamped `<= 0.18` (`< 0.20` ceiling), 6-stop linear blackbody ramp (`300..1100 C`),
+    exposure-scaled, with `F9` highlighting any illegal `> 0.20` non-fire/non-sky emission in MAGENTA.
+  * Simulation shader `uTime` in `pieces.ts`, `fx.ts`, and `post/grade.glsl` bound strictly to `CLOCK.sim` (stands completely still when paused).
+- Regression & soak suites:
+  * `npm test`: `61/61` PASS (57 prior + 4 v6.5 Shader Atlas gate suites).
+  * `npm run sim:all` & `npm run sim:resets -- 10`: ALL PASS, exact scene/collider parity (`bodies=60`, `colliders=8669`, `scene=137`, `dyn=0`, `awake=0`).
+  * `npm run bench:v6`: 600-frame headless CPU median `2.355 ms`, p99 `15.183 ms`, frames `>33 ms = 1`; heap `76.31 -> 83.75 MB`.
+  * `npm run build`: `dist/index.html` = `5,705.69 kB` (`2,044.83 kB` gzip), `90` modules, `0` external runtime URLs.
+- EXPLICITLY OPEN (NOT MEASURED — no Chromium/Playwright/WebGL2 GPU driver in headless sandbox):
+  * Gate G6 real-GPU per-shader ms budgets (`conc 1.1 ms`, `masn 1.3 ms`, `stel 1.4 ms`, `glas 0.7 ms`, `tmbr 1.0 ms`, `dust 1.9 ms`, etc. on GTX 1060 / M1).
+  * Live WebGL2 GLSL driver compilation & pixel-level F3–F10 inspection (`F8` fetch map, `F9` zero-magenta check, `F10` overdraw, `G5` 2-frame paused pixel diff).
+  * Gate G7 / Q3 / Q4 human visual five-shot & silent failure-mode recognition tests, and live Web Audio ear check.
 
 0. v6.0 MEASURED CLAIMS & OPEN GATES (Rule P5 — see EVIDENCE/V6_BENCH.txt)
 - TypeScript typecheck (tsc --noEmit): 0 errors (11/30 strict TS/TSX files incl. v6.ts).
