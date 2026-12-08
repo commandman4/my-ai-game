@@ -16,12 +16,16 @@ import {
 import {
   CLOCK, SOLVER_V6, computePieceMass, structureBuffer, heatField, disposalLedger,
 } from './v6';
+import {
+  fieldAtlas, getNoiseAtlas, bakeEdgeDistAttribute, buildPieceAtlasFragmentPrelude, mesoDecals,
+} from './shaderAtlas';
 
 export const W: any = {
   pieces: [], buildings: [], dynOrder: [], compounds: [], grid: new Map(),
   boxMesh: null, cylMesh: null, lodMesh: null,
   boxStructAttr: null, cylStructAttr: null,
   boxHeatAttr: null, cylHeatAttr: null,
+  boxAuxAttr: null, cylAuxAttr: null,
   dirtyM: false, dirtyC: false, dirtyLod: false, dirtyStruct: false,
   puff: 0, awake: 0, dynCount: 0, activeStatic: 0, promotedCount: 0, frame: 0,
   stamp: 1, onFast: null, onBreak: null, resetting: false,
@@ -31,8 +35,12 @@ export const W: any = {
     uTileScale: { value: 1 / TILE_METRES },
     uDebugView: { value: 0 },
     uTime: { value: 0 },
+    uExposureScale: { value: 1.0 },
     uHeatTex: { value: heatField.texture },
     uHeatBounds: { value: heatField.bounds },
+    uFieldTex: { value: fieldAtlas.texture },
+    uFieldWind: { value: fieldAtlas.windVec },
+    uNoiseTex: { value: null },
   },
   snapshots: [] as any[],
   maxSnapshots: 3,
@@ -44,7 +52,7 @@ export const W: any = {
   lastCollapseAt: -99,
 };
 
-// Single authorized writer sync from solver state -> StructureBuffer + GPU InstancedBufferAttributes (Gate Q5)
+// Single authorized writer sync from solver state -> StructureBuffer + GPU InstancedBufferAttributes (Gate Q5 + v6.5 N7/N10/breakFace)
 export function syncStructureBuffer(force = false) {
   if (!force && !W.dirtyStruct) return;
   structureBuffer.packFromSolver(
@@ -55,6 +63,28 @@ export function syncStructureBuffer(force = false) {
     W.cylHeatAttr,
     W.ghostSet,
   );
+  // Sync v6.5 aSimAux (x: breakFace 0/1, y: velocityMS N7, z: settleTimeS N10, w: massNorm N6)
+  const bAux = W.boxAuxAttr?.array as Float32Array | undefined;
+  const cAux = W.cylAuxAttr?.array as Float32Array | undefined;
+  if (bAux || cAux) {
+    const nowSim = G.time || 0;
+    for (let i = 0; i < W.pieces.length; i++) {
+      const p = W.pieces[i];
+      const arr = p.shape === 1 ? cAux : bAux;
+      if (!arr || p.inst < 0) continue;
+      const io = p.inst * 4;
+      const isBroken = (p.state !== 0 || p.cleanCut || (p.dmg ?? 0) > 0.15) ? 1.0 : 0.0;
+      const vel = Math.min(80, Math.max(0, p.prevSp || 0));
+      const settle = p.state !== 0 ? Math.min(60, Math.max(0, nowSim - (p.t0 || 0))) : 0.0;
+      const mNorm = Math.min(1, Math.sqrt(Math.max(50, p.massKg || 1000) / 50000));
+      arr[io] = isBroken;
+      arr[io + 1] = vel;
+      arr[io + 2] = settle;
+      arr[io + 3] = mNorm;
+    }
+    if (W.boxAuxAttr) W.boxAuxAttr.needsUpdate = true;
+    if (W.cylAuxAttr) W.cylAuxAttr.needsUpdate = true;
+  }
   W.dirtyStruct = false;
 }
 
@@ -179,29 +209,39 @@ export function queryStanding(x: number, y: number, z: number, r: number, cb: (p
   }
 }
 
-// v6.0 World-space 2-axis dominance-blend triplanar PBR shader (C-21: <= 6 fetches/frag, cap 8)
-// Includes: R1 structure buffer attributes, 1-oct analytic Worley craze cracks (Part III 3.2),
-// C-17 4-stage blackbody emissive fire ramp (0.7 Hz stage-4 pulse, non-fire <= 0.2),
-// M2 contact hardening AO, material surface character, R2 heat-field warmth, & F3-F8 debug views.
+// v6.5 Shader Atlas unified instanced material patch (precedence over v6.0 on fetch caps & debug F3-F10):
+// Composes /shaders/{shared,brdf,heat,field,conc,masn,stel,glas,tmbr}.glsl.
+// Enforces:
+//   - Stricter per-material fetch caps: conc <= 5, masn <= 6, stel <= 6, glas <= 4, tmbr <= 5 (all <= 6!)
+//   - Two-lobe BRDF + per-material grazing ceiling (CONCRETE 0.15, MASONRY 0.18, STEEL 0.90, GLASS 1.00, TIMBER 0.20)
+//   - Contact AO floor 0.35, baked 2 cm edgeDist bevel wear, >3 m macro break-face aggregate
+//   - 6-entry linear blackbody ramp (exposure-gated, non-fire <= 0.18) & Law 3 pause invariance (CLOCK.sim)
+//   - Eight instant debug views (F3 Structure .. F8 #ifdef DEBUG_FETCHES .. F9 Emissive Ownership .. F10 Overdraw)
 function makeShaderPatch(pack: any) {
+  const atlasPrelude = buildPieceAtlasFragmentPrelude();
   return (shader: any) => {
-    shader.uniforms.uAlbedoArr  = { value: pack.albedoArray };
-    shader.uniforms.uNormalArr  = { value: pack.normalArray };
-    shader.uniforms.uRoughArr   = { value: pack.roughArray };
-    shader.uniforms.uTileScale  = W.uniforms.uTileScale;
-    shader.uniforms.uRain       = W.uniforms.uRain;
-    shader.uniforms.uDebugView  = W.uniforms.uDebugView;
-    shader.uniforms.uTime       = W.uniforms.uTime;
-    shader.uniforms.uHeatTex    = W.uniforms.uHeatTex;
-    shader.uniforms.uHeatBounds = W.uniforms.uHeatBounds;
+    shader.uniforms.uAlbedoArr     = { value: pack.albedoArray };
+    shader.uniforms.uNormalArr     = { value: pack.normalArray };
+    shader.uniforms.uRoughArr      = { value: pack.roughArray };
+    shader.uniforms.uTileScale     = W.uniforms.uTileScale;
+    shader.uniforms.uRain          = W.uniforms.uRain;
+    shader.uniforms.uDebugView     = W.uniforms.uDebugView;
+    shader.uniforms.uTime          = W.uniforms.uTime;
+    shader.uniforms.uExposureScale = W.uniforms.uExposureScale;
+    shader.uniforms.uHeatTex       = W.uniforms.uHeatTex;
+    shader.uniforms.uHeatBounds    = W.uniforms.uHeatBounds;
+    shader.uniforms.uFieldTex      = W.uniforms.uFieldTex;
+    shader.uniforms.uFieldWind     = W.uniforms.uFieldWind;
 
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>
 attribute float aStyle;
 attribute float aMat;
+attribute float aEdgeDist;
 attribute vec3 aRestPos;
 attribute vec4 aStruct;
 attribute vec4 aHeatVar;
+attribute vec4 aSimAux;
 varying vec3 vP;
 varying vec3 vS;
 varying vec3 vTriPos;
@@ -211,7 +251,9 @@ varying vec3 vWorldPos;
 varying vec3 vRx;
 varying vec3 vRy;
 varying vec4 vStruct;
-varying vec4 vHeatVar;`)
+varying vec4 vHeatVar;
+varying vec4 vSimAux;
+varying float vEdgeDistM;`)
       .replace('#include <begin_vertex>', `#include <begin_vertex>
 vP = position + 0.5;
 #ifdef USE_INSTANCING
@@ -233,7 +275,9 @@ vTriNorm = normal;
 vMeta = vec3(aStyle, aMat, cbWp.y);
 vWorldPos = cbWp.xyz;
 vStruct = aStruct;
-vHeatVar = aHeatVar;`);
+vHeatVar = aHeatVar;
+vSimAux = aSimAux;
+vEdgeDistM = aEdgeDist * min(vS.x, min(vS.y, vS.z));`);
 
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>
@@ -241,11 +285,14 @@ uniform sampler2DArray uAlbedoArr;
 uniform sampler2DArray uNormalArr;
 uniform sampler2DArray uRoughArr;
 uniform sampler2D uHeatTex;
+uniform sampler2D uFieldTex;
 uniform vec4 uHeatBounds;
+uniform vec2 uFieldWind;
 uniform float uTileScale;
 uniform float uRain;
 uniform float uDebugView;
 uniform float uTime;
+uniform float uExposureScale;
 varying vec3 vP;
 varying vec3 vS;
 varying vec3 vTriPos;
@@ -256,162 +303,157 @@ varying vec3 vRx;
 varying vec3 vRy;
 varying vec4 vStruct;
 varying vec4 vHeatVar;
+varying vec4 vSimAux;
+varying float vEdgeDistM;
 
-// Analytic 1-octave cellular Worley distance (0 texture fetches!) for craze cracks (Part III 3.2)
-vec2 cbHash2(vec2 p) {
-  p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
-  return fract(sin(p) * 43758.5453);
-}
-float cbWorleyEdge(vec2 uv) {
-  vec2 n = floor(uv);
-  vec2 f = fract(uv);
-  float d1 = 8.0;
-  float d2 = 8.0;
-  for (int j = -1; j <= 1; j++) {
-    for (int i = -1; i <= 1; i++) {
-      vec2 g = vec2(float(i), float(j));
-      vec2 o = cbHash2(n + g);
-      vec2 r = g + o - f;
-      float d = dot(r, r);
-      if (d < d1) { d2 = d1; d1 = d; }
-      else if (d < d2) { d2 = d; }
-    }
-  }
-  return sqrt(d2) - sqrt(d1);
-}
-
-// C-17: Exact 4-stage blackbody emissive fire ramp (Part III 3.3)
-// #3a0d05 -> #6b1003 -> #94200a -> #c33a06 -> #f25c0c -> #ff8b1f -> #ffd08a
-vec3 cbBlackbody(float tempC, float tSec) {
-  if (tempC < 300.0) return vec3(0.0);
-  vec3 c = vec3(0.0);
-  float em = 0.0;
-  if (tempC < 500.0) {
-    float k = smoothstep(300.0, 500.0, tempC);
-    c = mix(vec3(0.227, 0.051, 0.020), vec3(0.420, 0.063, 0.012), k);
-    em = mix(0.04, 0.35, k);
-  } else if (tempC < 700.0) {
-    float k = (tempC - 500.0) / 200.0;
-    vec3 mid = mix(vec3(0.420, 0.063, 0.012), vec3(0.580, 0.125, 0.039), min(1.0, k * 2.0));
-    c = mix(mid, vec3(0.765, 0.227, 0.024), max(0.0, k * 2.0 - 1.0));
-    em = mix(0.35, 1.15, k);
-  } else if (tempC < 900.0) {
-    float k = (tempC - 700.0) / 200.0;
-    vec3 mid = mix(vec3(0.765, 0.227, 0.024), vec3(0.949, 0.361, 0.047), min(1.0, k * 2.0));
-    c = mix(mid, vec3(1.000, 0.545, 0.122), max(0.0, k * 2.0 - 1.0));
-    em = mix(1.15, 2.25, k);
-  } else {
-    float k = clamp((tempC - 900.0) / 200.0, 0.0, 1.0);
-    c = mix(vec3(1.000, 0.545, 0.122), vec3(1.000, 0.816, 0.541), k);
-    em = mix(2.25, 3.10, k);
-  }
-  // 0.7 Hz thermal pulsation in stage 4 (>= 820 C)
-  float pulse = tempC >= 820.0 ? (1.0 + 0.12 * sin(tSec * 4.3982297)) : 1.0;
-  return c * em * pulse;
-}
-
-vec3 cbRoleColor(float rChan) {
-  int r = int(floor(rChan * 5.0 + 0.5));
-  if (r == 0) return vec3(0.92, 0.24, 0.18); // COLUMN
-  if (r == 1) return vec3(0.93, 0.68, 0.16); // BEARING_WALL
-  if (r == 2) return vec3(0.36, 0.58, 0.79); // SLAB
-  if (r == 3) return vec3(0.88, 0.97, 0.98); // CORE
-  return vec3(0.66, 0.46, 0.92);             // FRAME
-}
-
-vec3 cbRainbow(float t) {
-  vec3 c = clamp(abs(mod(t * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
-  return mix(vec3(0.10, 0.18, 0.48), c, 0.85);
-}`)
+${atlasPrelude}
+`)
       .replace('#include <color_fragment>', `#include <color_fragment>
 float cbWin = 0.0;
-float cbRough = 0.88;
+float cbRough = 0.92;
+float cbMetal = 0.0;
+float cbGrazing = 0.15;
 vec3 cbTriN = vec3(0.0);
 float cbFetches = 0.0;
+float cbFetchBudget = 5.0;
 float cbCrack = 0.0;
 vec3 cbEmissiveFire = vec3(0.0);
 float cbLayer = floor(vMeta.y + 0.5);
 {
-  // C-21: TWO-AXIS DOMINANCE BLEND (drops weakest normal axis -> max 6 fetches/frag vs 9, cap 8!)
+  CbBrdfParams bp = cbMaterialBrdf(cbLayer);
+  cbRough = bp.roughness;
+  cbMetal = bp.metalness;
+  cbGrazing = bp.grazingLimit;
+
+  // Per-material v6.5 strict fetch caps:
+  //   conc (0): <= 5  | masn (1): <= 6  | glas (2): <= 4  | stel (3): <= 6  | tmbr (4): <= 5
+  bool singlePlaneMat = (cbLayer < 0.5) || (cbLayer > 1.5 && cbLayer < 2.5) || (cbLayer > 3.5);
+  cbFetchBudget = cbLayer < 0.5 ? 5.0 : (cbLayer < 1.5 ? 6.0 : (cbLayer < 2.5 ? 4.0 : (cbLayer < 3.5 ? 6.0 : 5.0)));
+
+  // C-21: TWO-AXIS DOMINANCE BLEND (drops weakest normal axis -> max 2 planes; singlePlaneMat uses dominant 1 plane = 3 fetches!)
   vec3 an = abs(vTriNorm);
   vec3 tw = pow(max(an, vec3(0.0)), vec3(6.0));
   if (an.x <= an.y && an.x <= an.z) tw.x = 0.0;
   else if (an.y <= an.x && an.y <= an.z) tw.y = 0.0;
   else tw.z = 0.0;
-  tw /= max(tw.x + tw.y + tw.z, 1e-4);
+  if (singlePlaneMat) {
+    if (an.x >= an.y && an.x >= an.z) tw = vec3(1.0, 0.0, 0.0);
+    else if (an.y >= an.x && an.y >= an.z) tw = vec3(0.0, 1.0, 0.0);
+    else tw = vec3(0.0, 0.0, 1.0);
+  } else {
+    tw /= max(tw.x + tw.y + tw.z, 1e-4);
+  }
 
   vec3 tp = vTriPos * uTileScale;
   vec3 alb = vec3(0.0);
   float rgh = 0.0;
   vec3 nAccum = vec3(0.0);
+  // On masonry/steel (<=6 cap), reserve 1 fetch for 64x64 field/heat texture when in bounds by sampling rough on primary axis only
+  bool hasHeatField = uHeatBounds.z > 1.0;
+  float primAxis = (tw.x >= tw.y && tw.x >= tw.z) ? 0.0 : ((tw.y >= tw.x && tw.y >= tw.z) ? 1.0 : 2.0);
+
   if (tw.x > 0.04) {
     vec2 uvx = tp.zy;
     alb += texture(uAlbedoArr, vec3(uvx, cbLayer)).rgb * tw.x;
-    rgh += texture(uRoughArr,  vec3(uvx, cbLayer)).g * tw.x;
+    cbFetches += 1.0;
+    if (!hasHeatField || primAxis < 0.5) {
+      rgh += texture(uRoughArr, vec3(uvx, cbLayer)).g * tw.x;
+      cbFetches += 1.0;
+    } else {
+      rgh += bp.roughness * tw.x;
+    }
     vec3 tn = texture(uNormalArr, vec3(uvx, cbLayer)).xyz * 2.0 - 1.0;
+    cbFetches += 1.0;
     float sx = vTriNorm.x >= 0.0 ? 1.0 : -1.0;
     nAccum += vec3(sx * tn.z, tn.y, tn.x) * tw.x;
-    cbFetches += 3.0;
   }
   if (tw.y > 0.04) {
     vec2 uvy = tp.xz;
     alb += texture(uAlbedoArr, vec3(uvy, cbLayer)).rgb * tw.y;
-    rgh += texture(uRoughArr,  vec3(uvy, cbLayer)).g * tw.y;
+    cbFetches += 1.0;
+    if (!hasHeatField || (primAxis > 0.5 && primAxis < 1.5)) {
+      rgh += texture(uRoughArr, vec3(uvy, cbLayer)).g * tw.y;
+      cbFetches += 1.0;
+    } else {
+      rgh += bp.roughness * tw.y;
+    }
     vec3 tn = texture(uNormalArr, vec3(uvy, cbLayer)).xyz * 2.0 - 1.0;
+    cbFetches += 1.0;
     float sy = vTriNorm.y >= 0.0 ? 1.0 : -1.0;
     nAccum += vec3(tn.x, sy * tn.z, tn.y) * tw.y;
-    cbFetches += 3.0;
   }
   if (tw.z > 0.04) {
     vec2 uvz = tp.xy;
     alb += texture(uAlbedoArr, vec3(uvz, cbLayer)).rgb * tw.z;
-    rgh += texture(uRoughArr,  vec3(uvz, cbLayer)).g * tw.z;
+    cbFetches += 1.0;
+    if (!hasHeatField || primAxis > 1.5) {
+      rgh += texture(uRoughArr, vec3(uvz, cbLayer)).g * tw.z;
+      cbFetches += 1.0;
+    } else {
+      rgh += bp.roughness * tw.z;
+    }
     vec3 tn = texture(uNormalArr, vec3(uvz, cbLayer)).xyz * 2.0 - 1.0;
+    cbFetches += 1.0;
     float sz = vTriNorm.z >= 0.0 ? 1.0 : -1.0;
     nAccum += vec3(tn.x, tn.y, sz * tn.z) * tw.z;
-    cbFetches += 3.0;
   }
+
   cbRough = rgh;
   cbTriN = length(nAccum) > 1e-4 ? normalize(nAccum) : normalize(vTriNorm);
   diffuseColor.rgb *= mix(vec3(1.0), alb * 1.10, 0.85);
 
-  // Material character: concrete strictly matte (Part III 3.7), steel subtle rolled streak, brick course variation
+  // Simulation numbers N1..N10 unpacked from StructureBuffer + attributes
+  float condN1 = clamp(vStruct.g, 0.0, 1.0);
+  float tempN2 = vHeatVar.x;
+  float dmgN5  = clamp(vStruct.a, 0.0, 1.0);
+  float expN8  = clamp(smoothstep(0.0, 48.0, vMeta.z) * 0.65 + 0.35, 0.0, 1.0);
+  float edgeWear = cbEdgeBevelWear(vEdgeDistM, dmgN5, expN8);
+  float breakMask = cbBreakFaceMask(vP, vSimAux.x, dmgN5);
+
+  // Dispatch canonical per-material v6.5 shader modules (/shaders/{conc,masn,stel,glas,tmbr}.glsl)
   if (cbLayer < 0.5) {
-    cbRough = max(cbRough, 0.88);
-  } else if (cbLayer > 0.5 && cbLayer < 1.5) {
-    // Brick micro-variation along vertical courses
-    float course = floor(vTriPos.y * 5.0);
-    float cvar = 0.94 + 0.12 * fract(sin(course * 91.7) * 4375.5);
-    diffuseColor.rgb *= cvar;
-  } else if (cbLayer > 1.5 && cbLayer < 2.5) {
-    // Steel subtle directional rolling streak (anisotropic feel)
-    float streak = 0.92 + 0.12 * sin(vTriPos.y * 28.0 + vTriPos.x * 6.0);
-    cbRough = clamp(cbRough * streak * 0.72, 0.24, 0.58);
+    cbEvalConcrete(vTriPos, vWorldPos, condN1, tempN2, dmgN5, vHeatVar.z, edgeWear, breakMask, diffuseColor.rgb, cbRough, cbMetal);
+  } else if (cbLayer < 1.5) {
+    cbEvalMasonry(vTriPos, condN1, tempN2, dmgN5, edgeWear, breakMask, diffuseColor.rgb, cbRough, cbMetal);
+  } else if (cbLayer > 2.5 && cbLayer < 3.5) {
+    cbEvalSteel(vTriPos, condN1, tempN2, dmgN5, edgeWear, breakMask, diffuseColor.rgb, cbRough, cbMetal);
+  } else if (cbLayer > 3.5 && cbLayer < 4.5) {
+    cbEvalTimber(vTriPos, condN1, tempN2, dmgN5, vHeatVar.z, breakMask, diffuseColor.rgb, cbRough, cbMetal);
   }
 
-  // Facade window glazing cutout
+  // Facade window glazing cutout + DECORATIVE: rain on window (/shaders/glas.glsl, Law 1 sole exception)
   float st = vMeta.x;
   float fv = vP.y;
+  float fu = vP.x;
   float ax = abs(vTriNorm.x), az = abs(vTriNorm.z);
   if (st > 0.5 && (ax > 0.5 || az > 0.5) && vS.y > 1.6) {
     float u = ax > 0.5 ? vP.z : vP.x;
     float su = ax > 0.5 ? vS.z : vS.x;
     float cols = max(1.0, floor(su / 1.7 + 0.5));
     float rows = max(1.0, floor(vS.y / 3.2 + 0.5));
-    float fu = fract(u * cols);
+    fu = fract(u * cols);
     fv = fract(vP.y * rows);
     float lo = st > 1.5 ? 0.2 : 0.06;
     float mu = step(lo, fu) * step(fu, 1.0 - lo);
     float mv = step(st > 1.5 ? 0.3 : 0.09, fv) * step(fv, st > 1.5 ? 0.78 : 0.93);
     cbWin = mu * mv;
   }
-  vec3 wc = st > 1.5 ? vec3(0.06, 0.09, 0.13) : vec3(0.24, 0.50, 0.68) * (0.72 + 0.48 * fv);
-  diffuseColor.rgb = mix(diffuseColor.rgb, wc, cbWin * 0.86);
+  if (cbWin > 0.5 || (cbLayer > 1.5 && cbLayer < 2.5)) {
+    vec3 gAlb = diffuseColor.rgb;
+    float gRough = cbRough;
+    float gMetal = cbMetal;
+    cbEvalGlass(vec2(fu, fv), st, condN1, dmgN5, uRain, uTime, gAlb, gRough, gMetal);
+    float gMix = cbLayer > 1.5 && cbLayer < 2.5 ? 0.88 : cbWin * 0.88;
+    diffuseColor.rgb = mix(diffuseColor.rgb, gAlb, gMix);
+    cbRough = mix(cbRough, gRough, gMix);
+    cbMetal = mix(cbMetal, gMetal, gMix);
+    cbGrazing = mix(cbGrazing, 1.0, gMix);
+  }
 
-  // Part III 3.2: Condition-driven craze cracks (0 extra fetches — 1-octave Worley, width ~ (1 - cond)^2.5)
-  float weak = clamp(1.0 - vStruct.g, 0.0, 1.0);
-  if (weak > 0.02 || vStruct.a > 0.08) {
-    float severity = max(weak, vStruct.a * 0.65);
+  // Part IV: Micro-scale (<10 cm) condition-driven craze cracks (0 extra fetches — 1-octave Worley, Law 2: zero cracks when cond=1 & dmg=0)
+  float weak = clamp(1.0 - condN1, 0.0, 1.0);
+  if (weak > 0.02 || dmgN5 > 0.08) {
+    float severity = max(weak, dmgN5 * 0.65);
     vec2 cuv = ax > 0.5 ? vTriPos.zy : (an.y > 0.5 ? vTriPos.xz : vTriPos.xy);
     float edge = cbWorleyEdge(cuv * 1.15);
     float wCrack = 0.008 + 0.11 * pow(severity, 2.2);
@@ -420,30 +462,32 @@ float cbLayer = floor(vMeta.y + 0.5);
     cbRough = mix(cbRough, 0.98, cbCrack);
   }
 
-  // M2: Ground grime + joint contact hardening AO (from structure buffer neighbor/root degree) + soot
+  // Contact AO (strictly >= 0.35 floor, Part V) + ground grime + soot + wetness (N9) + settled dust coat (N10)
   float grime = mix(0.76, 1.0, smoothstep(0.0, 6.0, vMeta.z));
   float edgeProx = max(max(abs(vP.x - 0.5), abs(vP.y - 0.5)), abs(vP.z - 0.5));
-  float jointAO = 1.0 - smoothstep(0.36, 0.50, edgeProx) * (0.20 * vHeatVar.y);
+  float jointAO = cbContactAO(vHeatVar.y, edgeProx);
   float sootDark = mix(1.0, 0.38, clamp(vHeatVar.z, 0.0, 1.0));
-  float skyLift = mix(1.0, 1.06, smoothstep(20.0, 120.0, vMeta.z));
+  float settleDust = smoothstep(1.5, 14.0, vSimAux.z) * max(0.0, vTriNorm.y) * 0.18;
   float wet = mix(1.0, 0.78, uRain * 0.7);
-  diffuseColor.rgb *= grime * jointAO * sootDark * skyLift * wet;
+  diffuseColor.rgb = mix(diffuseColor.rgb * grime * jointAO * sootDark * wet, vec3(0.68, 0.66, 0.62), settleDust);
 
-  // C-17: 4-stage blackbody emissive glow on heated members + soft ambient heat bounce (1 fetch when in bounds -> max 7 <= 8)
-  cbEmissiveFire = cbBlackbody(vHeatVar.x, uTime);
+  // Part VI / C-17: 6-entry linear blackbody ramp (exposure-gated) + 64x64 field warm bounce (1 fetch -> <= cap!)
+  cbEmissiveFire = cbBlackbody6(tempN2, uTime, uExposureScale);
   if (uHeatBounds.z > 1.0) {
     vec2 huv = (vWorldPos.xz - uHeatBounds.xy) / uHeatBounds.zw;
     if (huv.x > 0.0 && huv.x < 1.0 && huv.y > 0.0 && huv.y < 1.0) {
       vec4 hf = texture2D(uHeatTex, huv);
       cbFetches += 1.0;
       float hFade = clamp(1.0 - vWorldPos.y / 42.0, 0.0, 1.0);
-      // C-17 discipline: ambient warm bounce capped strictly <= 0.18 (< 0.2 non-fire ceiling!)
+      // C-17 & F9 Emissive Ownership: non-fire bounce capped strictly <= 0.18 (< 0.20 ceiling!)
       cbEmissiveFire += min(vec3(0.18), hf.rgb * hf.a * 0.22 * hFade);
     }
   }
 }`)
       .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
-roughnessFactor = clamp(mix(cbRough, 0.12, cbWin) * mix(1.0, 0.42, uRain), 0.08, 0.98);`)
+roughnessFactor = clamp(cbRough * mix(1.0, 0.44, uRain * (1.0 - cbMetal * 0.5)), 0.05, 0.99);`)
+      .replace('#include <metalnessmap_fragment>', `#include <metalnessmap_fragment>
+metalnessFactor = clamp(cbMetal, 0.0, 1.0);`)
       .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
 totalEmissiveRadiance += cbEmissiveFire;`)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
@@ -455,15 +499,21 @@ totalEmissiveRadiance += cbEmissiveFire;`)
   normal = normalize(mix(normal, vn, min(0.95, nStr)));
 }`)
       .replace('#include <opaque_fragment>', `#include <opaque_fragment>
-// Part III 3.10: Six instant shader debug views (F3-F8) reading directly from single-writer aStruct
+// Per-material grazing Fresnel damping so matte concrete/masonry never get plastic rim sheen (Part V)
+{
+  float cbNoV = clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0);
+  float rimExcess = pow(1.0 - cbNoV, 4.0) * (1.0 - cbGrazing);
+  gl_FragColor.rgb *= (1.0 - rimExcess * 0.22);
+}
+// Part XIII: Eight instant shader debug views (F3-F10) reading directly from single-writer aStruct
 if (uDebugView > 0.5) {
   int dv = int(floor(uDebugView + 0.5));
   if (dv == 1) {
-    // F3 STRUCTURE: role colours + 2 Hz flash on unsupported
+    // F3 STRUCTURE: role colours + 2 Hz flash on unsupported (uses uTime = CLOCK.sim -> pauses cleanly!)
     vec3 rc = cbRoleColor(vStruct.r);
     if (vHeatVar.w > 1.5) rc = vec3(1.0, 0.92, 0.22); // prediction ghost
     else if (vHeatVar.w > 0.5 || vStruct.b > 0.995) {
-      float fl = 0.5 + 0.5 * sign(sin(uTime * 12.56637)); // 2 Hz flash
+      float fl = 0.5 + 0.5 * sign(sin(uTime * 12.56637));
       rc = mix(vec3(1.0, 0.15, 0.86), vec3(1.0), fl * 0.55);
     }
     gl_FragColor.rgb = rc;
@@ -474,15 +524,32 @@ if (uDebugView > 0.5) {
     // F5 ROOT DEPTH: B channel hop count rainbow (unsupported -> magenta)
     gl_FragColor.rgb = vStruct.b > 0.995 ? vec3(1.0, 0.15, 0.86) : cbRainbow(clamp(vStruct.b * 12.0, 0.0, 1.0));
   } else if (dv == 4) {
-    // F6 DAMAGE: A channel red
-    gl_FragColor.rgb = vec3(0.08 + 0.92 * vStruct.a, 0.05 * (1.0 - vStruct.a), 0.05 * (1.0 - vStruct.a));
+    // F6 DAMAGE: combined micro + macro damage (meso decals overlay in crimson)
+    float dm = clamp(max(vStruct.a, cbCrack * 0.8), 0.0, 1.0);
+    gl_FragColor.rgb = vec3(0.08 + 0.92 * dm, 0.05 * (1.0 - dm), 0.05 * (1.0 - dm));
   } else if (dv == 5) {
     // F7 ALBEDO FLAT: unlit diffuse albedo
     gl_FragColor.rgb = diffuseColor.rgb;
   } else if (dv == 6) {
-    // F8 FETCH COUNT: texture fetch heat map (green <= 4, amber <= 7, red > 8)
-    vec3 fc = cbFetches <= 4.5 ? vec3(0.15, 0.85, 0.28) : (cbFetches <= 8.0 ? vec3(0.95, 0.72, 0.12) : vec3(0.96, 0.14, 0.14));
+    // F8 FETCH COUNT (#ifdef DEBUG_FETCHES): green <= 4, amber <= per-shader cap, red > cap
+    #ifdef DEBUG_FETCHES
+    vec3 fc = cbFetches <= 4.5
+      ? vec3(0.15, 0.85, 0.28)
+      : (cbFetches <= cbFetchBudget + 0.1 ? vec3(0.95, 0.72, 0.12) : vec3(0.96, 0.14, 0.14));
     gl_FragColor.rgb = fc;
+    #endif
+  } else if (dv == 7) {
+    // F9 EMISSIVE OWNERSHIP: > 0.20 allowed ONLY when tempC >= 300 C; any illegal > 0.20 flashes MAGENTA!
+    float emPeak = max(totalEmissiveRadiance.r, max(totalEmissiveRadiance.g, totalEmissiveRadiance.b));
+    if (emPeak > 0.20) {
+      bool legalHeat = vHeatVar.x >= 300.0;
+      gl_FragColor.rgb = legalHeat ? vec3(1.0, 0.52, 0.06) : vec3(1.0, 0.0, 1.0);
+    } else {
+      gl_FragColor.rgb = vec3(emPeak * 0.65 + 0.03);
+    }
+  } else if (dv == 8) {
+    // F10 OVERDRAW: base opaque draw = cool dark blue (transparent dust/decal/ember layers add warm steps)
+    gl_FragColor.rgb = vec3(0.08, 0.16, 0.34);
   }
 }`);
   };
@@ -615,28 +682,33 @@ export function promoteAll() {
 export function finalize(initialFocusX = 0, initialFocusZ = 0) {
   const pack = getTexturePack();
   W.texPack = pack;
+  W.uniforms.uNoiseTex.value = getNoiseAtlas().texture;
   const patch = makeShaderPatch(pack);
   const boxes = W.pieces.filter((p: any) => p.shape === 0);
   const cyls = W.pieces.filter((p: any) => p.shape === 1);
   const mk = (geo: THREE.BufferGeometry, n: number, list: any[], key: string) => {
+    bakeEdgeDistAttribute(geo, key === 'cyl');
     const count = Math.max(1, n);
     const style = new THREE.InstancedBufferAttribute(new Float32Array(count), 1);
     const matA  = new THREE.InstancedBufferAttribute(new Float32Array(count), 1);
     const restP = new THREE.InstancedBufferAttribute(new Float32Array(count * 3), 3);
     const structA = new THREE.InstancedBufferAttribute(new Float32Array(count * 4), 4);
     const heatA = new THREE.InstancedBufferAttribute(new Float32Array(count * 4), 4);
+    const auxA = new THREE.InstancedBufferAttribute(new Float32Array(count * 4), 4);
     structA.setUsage(THREE.DynamicDrawUsage);
     heatA.setUsage(THREE.DynamicDrawUsage);
+    auxA.setUsage(THREE.DynamicDrawUsage);
     geo.setAttribute('aStyle', style);
     geo.setAttribute('aMat', matA);
     geo.setAttribute('aRestPos', restP);
     geo.setAttribute('aStruct', structA);
     geo.setAttribute('aHeatVar', heatA);
+    geo.setAttribute('aSimAux', auxA);
     disposalLedger.track(geo, `pieces-geo-${key}`);
-    const mat = new THREE.MeshStandardMaterial({ roughness: 0.88, metalness: 0.04 });
+    const mat = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0.0 });
     disposalLedger.track(mat, `pieces-mat-${key}`);
     mat.onBeforeCompile = patch;
-    mat.customProgramCacheKey = () => 'citybreak-v6-triplanar-pbr-' + key;
+    mat.customProgramCacheKey = () => 'citybreak-v65-shader-atlas-' + key;
     const m = new THREE.InstancedMesh(geo, mat, count);
     m.frustumCulled = false; m.castShadow = true; m.receiveShadow = true;
     list.forEach((p, i) => {
@@ -647,17 +719,35 @@ export function finalize(initialFocusX = 0, initialFocusZ = 0) {
     });
     m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     m.count = n;
-    return { m, structA, heatA };
+    return { m, structA, heatA, auxA };
   };
   const bPack = mk(new THREE.BoxGeometry(1, 1, 1), boxes.length, boxes, 'box');
   const cPack = mk(new THREE.CylinderGeometry(0.5, 0.5, 1, 14), cyls.length, cyls, 'cyl');
-  W.boxMesh = bPack.m; W.boxStructAttr = bPack.structA; W.boxHeatAttr = bPack.heatA;
-  W.cylMesh = cPack.m; W.cylStructAttr = cPack.structA; W.cylHeatAttr = cPack.heatA;
+  W.boxMesh = bPack.m; W.boxStructAttr = bPack.structA; W.boxHeatAttr = bPack.heatA; W.boxAuxAttr = bPack.auxA;
+  W.cylMesh = cPack.m; W.cylStructAttr = cPack.structA; W.cylHeatAttr = cPack.heatA; W.cylAuxAttr = cPack.auxA;
 
-  // LOD1 proxy InstancedMesh (1 draw call for every distant building across 3.24 km²)
+  // LOD1 proxy InstancedMesh (1 draw call for every distant building across 3.24 km²) + F3-F10 debug routing
   const lodCount = Math.max(1, W.buildings.length);
   const lodGeo = disposalLedger.track(new THREE.BoxGeometry(1, 1, 1), 'lod-geo');
   const lodMat = disposalLedger.track(new THREE.MeshStandardMaterial({ roughness: 0.90, metalness: 0.03 }), 'lod-mat');
+  lodMat.onBeforeCompile = (shader: any) => {
+    shader.uniforms.uDebugView = W.uniforms.uDebugView;
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nuniform float uDebugView;')
+      .replace('#include <opaque_fragment>', `#include <opaque_fragment>
+if (uDebugView > 0.5) {
+  int dv = int(floor(uDebugView + 0.5));
+  if (dv == 1) gl_FragColor.rgb = vec3(0.42, 0.46, 0.52);
+  else if (dv == 2) gl_FragColor.rgb = vec3(1.0);
+  else if (dv == 3) gl_FragColor.rgb = vec3(0.14, 0.28, 0.62);
+  else if (dv == 4) gl_FragColor.rgb = vec3(0.08, 0.05, 0.05);
+  else if (dv == 5) gl_FragColor.rgb = diffuseColor.rgb;
+  else if (dv == 6) gl_FragColor.rgb = vec3(0.15, 0.85, 0.28);
+  else if (dv == 7) gl_FragColor.rgb = vec3(0.03);
+  else if (dv == 8) gl_FragColor.rgb = vec3(0.08, 0.16, 0.34);
+}`);
+  };
+  lodMat.customProgramCacheKey = () => 'citybreak-v65-lod1';
   W.lodMesh = new THREE.InstancedMesh(lodGeo, lodMat, lodCount);
   W.lodMesh.frustumCulled = false; W.lodMesh.castShadow = false; W.lodMesh.receiveShadow = true;
   W.lodMesh.count = W.buildings.length;
@@ -1164,6 +1254,14 @@ export function restoreSnapshot(cx?: number, cz?: number, radius?: number): { re
     if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
     if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
     W.dirtyM = W.dirtyC = false;
+    // Law 2: Reverser clears stale meso decals and re-stamps only currently stressed/damaged standing pieces
+    mesoDecals.reset();
+    for (let i = 0; i < W.pieces.length; i++) {
+      const p = W.pieces[i];
+      if (p.state === 0 && !p.demoted && ((p.cond ?? 1) < 0.85 || (p.dmg ?? 0) > 0.12)) {
+        mesoDecals.spawnOnPiece(p, (p.dmg ?? 0) > 0.45 ? 1 : 0);
+      }
+    }
   }
   syncStructureBuffer(true);
   return { restored, remaining: W.snapshots.length };
@@ -1262,7 +1360,8 @@ export function updatePieces(dt: number) {
     if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
     W.dirtyC = false;
   }
-  W.uniforms.uTime.value = CLOCK.now;
+  // Law 3: uTime MUST track CLOCK.sim (stands completely still when paused!)
+  W.uniforms.uTime.value = CLOCK.sim;
   if (W.dirtyStruct) syncStructureBuffer(false);
   return awake;
 }
@@ -1328,5 +1427,7 @@ export function resetPieces(focusX = 0, focusZ = 0) {
   if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
   W.dirtyM = W.dirtyC = W.dirtyLod = false;
   W.lastCollapseAt = -99;
+  mesoDecals.reset();
+  fieldAtlas.reset();
   syncStructureBuffer(true);
 }

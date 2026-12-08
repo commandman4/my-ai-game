@@ -2,19 +2,22 @@
 import * as THREE from 'three';
 import { G, rnd, clamp, _c1 } from './core';
 import { heatField, settleCamera, CLOCK, disposalLedger } from './v6';
+import { DUST_GLSL, EMBR_GLSL } from './glslLoader';
+import { fieldAtlas, getNoiseAtlas } from './shaderAtlas';
 
 const _hsl = { h: 0, s: 0, l: 0 };
 const _fo = new THREE.Vector3();
 const _fq = new THREE.Quaternion();
 
-// v6.0 DOCUMENTED EXPENSIVE SHADER EXCEPTION (C-21 / Part III 3.4 & Part X 10.5):
-// Volumetric dust sprite shader with 1.5..40 px (medium) / 1.5..56 px (high) clamp (M4),
-// 64x64 Heat Field tinting & thermal thinning (R2), directional sun lobe & medium fallback.
-const DUST_VERT = `
+// v6.5 Shader Atlas (/shaders/dust.glsl + /shaders/embr.glsl):
+// Volumetric dust sprite shader (sole documented <=9 fetch exception, soft-depth fade, 64x64 field & heat tinting,
+// 1.5..40 px medium / 1.5..56 px high point clamp) + velocity-streaked blackbody embers (<=1 fetch).
+const DUST_VERT = `// SERVES: N6 massKg & N10 settleTimeS (dust vertex sprite size clamp)
 attribute float aSize;
 attribute vec4 aCol;
 varying vec4 vC;
 varying vec3 vWp;
+varying float vViewZ;
 uniform float uScale;
 uniform float uPointMin;
 uniform float uPointMax;
@@ -23,6 +26,7 @@ void main(){
   vec4 wp = modelMatrix * vec4(position, 1.0);
   vWp = wp.xyz;
   vec4 mv = viewMatrix * wp;
+  vViewZ = -mv.z;
   if (aSize <= 0.0001 || aCol.a <= 0.002) {
     gl_PointSize = 0.0;
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -33,62 +37,35 @@ void main(){
   gl_Position = projectionMatrix * mv;
 }`;
 
-const DUST_FRAG = `
-varying vec4 vC;
-varying vec3 vWp;
-uniform sampler2D uHeatTex;
-uniform vec4 uHeatBounds;
-uniform vec3 uSunDir;
-uniform float uTime;
-uniform float uDustQuality; // 0 = medium single-lobe fallback, 1 = high wispy turbulent lobe
-float dHash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-float dNoise(vec2 p){
-  vec2 i = floor(p), f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(dHash(i), dHash(i + vec2(1.0, 0.0)), f.x),
-             mix(dHash(i + vec2(0.0, 1.0)), dHash(i + vec2(1.0, 1.0)), f.x), f.y);
-}
-void main(){
-  vec2 p = gl_PointCoord - 0.5;
-  float r = length(p);
-  if (r > 0.5) discard;
-  // Soft rounded puff silhouette (+ turbulent billow on high tier)
-  float puff = smoothstep(0.50, 0.14, r);
-  if (uDustQuality > 0.5) {
-    float n = dNoise(gl_PointCoord * 4.5 + vWp.xz * 0.09 + vec2(uTime * 0.15, -uTime * 0.1));
-    puff *= smoothstep(0.18, 0.85, puff + (n - 0.5) * 0.42);
-  }
-  // Directional fake-sphere hemisphere lighting from sun
-  float nz = sqrt(max(0.0, 0.25 - dot(p, p))) * 2.0;
-  vec3 sn = normalize(vec3(p.x * 2.0, -p.y * 2.0, nz));
-  float wrap = clamp(dot(sn, normalize(vec3(uSunDir.x, max(0.25, uSunDir.y), 0.6))) * 0.5 + 0.5, 0.0, 1.0);
-  vec3 col = vC.rgb * mix(0.68, 1.12, wrap);
-  float alpha = vC.a * puff;
-  // R2: Sample 64x64 Heat Field — glow warm orange near fire, thin alpha where intense heat
-  if (uHeatBounds.z > 1.0) {
-    vec2 huv = (vWp.xz - uHeatBounds.xy) / uHeatBounds.zw;
-    if (huv.x > 0.0 && huv.x < 1.0 && huv.y > 0.0 && huv.y < 1.0) {
-      vec4 hf = texture2D(uHeatTex, huv);
-      float hFade = clamp(1.0 - vWp.y / 55.0, 0.0, 1.0);
-      float hs = hf.a * hFade;
-      col = mix(col, hf.rgb * 1.35 + vec3(0.18, 0.06, 0.01), clamp(hs * 0.72, 0.0, 0.78));
-      alpha *= (1.0 - hs * 0.28);
-    }
-  }
-  gl_FragColor = vec4(col, alpha);
-  if (gl_FragColor.a < 0.004) discard;
-}`;
+const DUST_FRAG = DUST_GLSL;
 
-const GLOW_VERT = `
-attribute float aSize; attribute vec4 aCol; varying vec4 vC; uniform float uScale;
-void main(){ vC=aCol; vec4 mv=modelViewMatrix*vec4(position,1.0);
-  if (aSize <= 0.0001 || aCol.a <= 0.002) { gl_PointSize = 0.0; gl_Position = vec4(2.0,2.0,2.0,1.0); return; }
-  gl_PointSize=clamp(aSize*uScale/max(0.5,-mv.z), 1.5, 96.0); gl_Position=projectionMatrix*mv; }`;
-const GLOW_FRAG = `
+const GLOW_VERT = `// SERVES: N2 temperatureC & N7 velocityMS (velocity-projected blackbody ember sprite)
+attribute float aSize;
+attribute vec4 aCol;
+attribute vec3 aVel;
 varying vec4 vC;
-void main(){ vec2 p=gl_PointCoord-0.5; float d=length(p);
-  float a=smoothstep(0.5,0.08,d);
-  gl_FragColor=vec4(vC.rgb, vC.a*a); if(gl_FragColor.a<0.004) discard; }`;
+varying vec2 vVelDir;
+varying float vSpeed;
+uniform float uScale;
+void main(){
+  vC = aCol;
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  if (aSize <= 0.0001 || aCol.a <= 0.002) {
+    gl_PointSize = 0.0;
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    vVelDir = vec2(0.0, 1.0);
+    vSpeed = 0.0;
+    return;
+  }
+  vec3 vView = (viewMatrix * vec4(aVel, 0.0)).xyz;
+  vSpeed = length(aVel);
+  vec2 vd = vec2(vView.x, -vView.y);
+  float vl = length(vd);
+  vVelDir = vl > 1e-3 ? vd / vl : vec2(0.0, 1.0);
+  gl_PointSize = clamp(aSize * uScale / max(0.5, -mv.z), 1.5, 96.0);
+  gl_Position = projectionMatrix * mv;
+}`;
+const GLOW_FRAG = EMBR_GLSL;
 
 class Particles {
   max: number; points: THREE.Points; pos: Float32Array; col: Float32Array; size: Float32Array;
@@ -105,6 +82,7 @@ class Particles {
     g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('aCol', new THREE.BufferAttribute(this.col, 4).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('aSize', new THREE.BufferAttribute(this.size, 1).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aVel', new THREE.BufferAttribute(this.vel, 3).setUsage(THREE.DynamicDrawUsage));
     const m = disposalLedger.track(new THREE.ShaderMaterial({
       vertexShader: additive ? GLOW_VERT : DUST_VERT,
       fragmentShader: additive ? GLOW_FRAG : DUST_FRAG,
@@ -153,13 +131,17 @@ class Particles {
     }
     this.alive = n;
     const g = this.points.geometry;
-    g.attributes.position.needsUpdate = true; g.attributes.aCol.needsUpdate = true; g.attributes.aSize.needsUpdate = true;
+    g.attributes.position.needsUpdate = true;
+    g.attributes.aCol.needsUpdate = true;
+    g.attributes.aSize.needsUpdate = true;
+    if (g.attributes.aVel) g.attributes.aVel.needsUpdate = true;
   }
   clear() {
-    this.life.fill(0); this.size.fill(0); this.alive = 0;
+    this.life.fill(0); this.size.fill(0); this.vel.fill(0); this.alive = 0;
     for (let i = 3; i < this.col.length; i += 4) this.col[i] = 0;
     const g = this.points.geometry;
     g.attributes.aCol.needsUpdate = true; g.attributes.aSize.needsUpdate = true;
+    if (g.attributes.aVel) g.attributes.aVel.needsUpdate = true;
   }
 }
 
@@ -173,12 +155,21 @@ export const fx: any = {
   dustCapScale: 1.0,     // Part IV 4.4 runtime single-item degrade lever
   init(scene: THREE.Scene) {
     fx.scene = scene;
+    const noiseTex = getNoiseAtlas().texture;
     fx.uniforms = {
       uScale: { value: 800 },
       uPointMin: { value: 1.5 },
       uPointMax: { value: 40.0 }, // M4: 40 px medium default, 56 px high
       uHeatTex: { value: heatField.texture },
       uHeatBounds: { value: heatField.bounds },
+      uFieldTex: { value: fieldAtlas.texture },
+      uNoiseTex: { value: noiseTex },
+      uDepthTex: { value: null },
+      uHasDepth: { value: 0.0 },
+      uNearFar: { value: new THREE.Vector2(1.0, 2600.0) },
+      uInvRes: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
+      uExposureScale: { value: 1.0 },
+      uDebugView: { value: 0.0 },
       uSunDir: { value: new THREE.Vector3(0.45, 0.78, 0.42).normalize() },
       uTime: { value: 0 },
       uDustQuality: { value: 0.0 }, // 0 = medium fallback, 1 = high
@@ -437,7 +428,9 @@ export const fx: any = {
   },
   update(dt: number, camera: THREE.PerspectiveCamera, height: number) {
     fx.uniforms.uScale.value = (height * 0.5) / Math.tan((camera.fov * Math.PI) / 360);
-    fx.uniforms.uTime.value = CLOCK.now;
+    // Law 3: simulation time stands still when paused!
+    fx.uniforms.uTime.value = CLOCK.sim;
+    fx.uniforms.uNearFar.value.set(camera.near || 1.0, camera.far || 2600.0);
     if (dt <= 0) return;
     fx.t += dt;
     // B2: Release delayed air-displacement dust curtains (110-180 ms after heavy impact)

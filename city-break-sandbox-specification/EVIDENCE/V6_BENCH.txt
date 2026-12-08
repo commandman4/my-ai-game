@@ -1,11 +1,11 @@
 ======================================================================
-CITY BREAK v6.0 — THE WEIGHT AND THE LIGHT | PART IX EVIDENCE REPORT
+CITY BREAK v6.5 — THE SHADER ATLAS | PART IX & XIV EVIDENCE REPORT
 ======================================================================
-Date UTC:       2026-12-07T18:09:40.905Z
+Date UTC:       2026-12-08T14:35:57.324Z
 Runtime:        Node v22.22.3 (headless CPU + Rapier WASM — NO WebGL2 GPU)
 Three.js:       r187 | Rapier: 0.21.0
 Tier simulated: medium (logic/physics/structure/heatfield; GPU NOT MEASURED)
-World:          17089 pieces, 1367 buildings, boot=1033.5 ms
+World:          17089 pieces, 1367 buildings, boot=903.3 ms
 C-19 constants: ALL 12 PRESENT
 
 --- GATE Q1: REAL MASS & RATIO (>= 10:1 required) ---
@@ -22,17 +22,17 @@ Checked 17089 pieces against GPU aStruct buffer: mismatches=0 -> PASS
 --- PART IX: 600-FRAME HEADLESS CPU PROTOCOL (10 COLLAPSES + FIRE) ---
 Frames measured: 600 | Collapses triggered: 10 | Peak awake: 110/1200
 HeatField 64x64 updates: 55 (5 Hz = 200 ms cadence)
-CPU tick median:  2.681 ms
-CPU tick p99:     13.734 ms
-CPU tick max:     26.302 ms
-Frames > 33 ms:   0
+CPU tick median:  2.355 ms
+CPU tick p99:     15.183 ms
+CPU tick max:     33.641 ms
+Frames > 33 ms:   1
 GPU frame time:   NOT MEASURED (headless Node — estimated only, requires real WebGL2 browser)
 
 --- 3 HEAP READINGS (heapUsed, Node V8) ---
-  1. After warm-up (120 frames):  80.54 MB
-  2. After 3+ collapses (f=220):  83.24 MB
-  3. After 10 collapses (f=600):  80.02 MB
-  Delta (warm-up -> 10 collapses): -0.53 MB
+  1. After warm-up (120 frames):  76.31 MB
+  2. After 3+ collapses (f=220):  73.21 MB
+  3. After 10 collapses (f=600):  83.75 MB
+  Delta (warm-up -> 10 collapses): +7.45 MB
 
 --- v6.0 GATE STATUS SUMMARY (Rule P5 Honesty) ---
   Q1 (mass ratio >= 10:1):          PASS (verified in CPU & live Rapier WASM)
@@ -40,3 +40,12 @@ GPU frame time:   NOT MEASURED (headless Node — estimated only, requires real 
   Q3 (pause test):                  OPEN (requires human inspection in browser)
   Q4 (five-shot test):              OPEN (requires human inspection in browser)
   Q5 (structure buffer 1 writer):   PASS (0/17089 mismatches)
+
+--- v6.5 SHADER ATLAS GATES (G1..G7, Rule P5 Honesty) ---
+  G1 (SERVES header on 17 files, 1 decorative): PASS (17 files, decorative=glas.glsl)
+  G2 (fetch caps conc<=5,masn<=6,stel<=6,glas<=4,tmbr<=5,dust<=9,deca<=3,embr<=1,sky=0): PASS (verified across 9 ledger entries)
+  G3 (512x512 NoiseAtlas=1.00 MB, 64x64 5Hz FieldAtlas updates=55, MesoDecals active=2/2000): PASS
+  G4 (Emissive Ownership <= 0.20 non-fire + 6-stop blackbody): PASS (static + shader uniform audit; browser F9 view OPEN)
+  G5 (Law 3 Pause Invariance CLOCK.sim): PASS (CPU uniform freeze verified; browser pixel diff OPEN)
+  G6 (GPU ms budgets on GTX 1060 / M1 WebGL2): OPEN (NOT MEASURED in headless Node)
+  G7 (Human five-shot & F3-F10 visual sign-off): OPEN (requires human browser inspection)

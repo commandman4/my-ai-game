@@ -8,3 +8,4 @@
 2026-12-07T05:43:52Z  EVIDENCE    captured M0, C1, C2, M4, M6, M7, M8 transcripts; caught 3 capture-order print bugs in C2/M4/M6 on readback
 2026-12-07T05:44:44Z  EVIDENCE    regenerated C2, M4, M6 cleanly; dual audit 0/0 offenders; 0 external URLs in dist/index.html
 2026-12-07T05:46:00Z  M9 DOCS     wrote BUDGET.md (3 rows), STRUCTURE_NOTES.md, MODES.md, FIRE.md, CONTRACTS.md, HONESTY.md, SESSION_REPORT.md (Section 5 first), STATE.md
+2026-12-08T14:40:00Z  v6.5 ATLAS  built 17 canonical /shaders/**/*.glsl modules (Law 1 SERVES header + sole glas.glsl DECORATIVE exception), glslLoader.ts + shaderAtlas.ts (512x512 NoiseAtlas, 64x64 5Hz FieldAtlas, HalfResStructure 9-tap upsample, 128-face EnvCube, <=2000 end-origin MesoDecalPool, aEdgeDist bevel, 6-stop blackbody, F3-F10 debug views incl. F8 DEBUG_FETCHES, F9 Emissive Ownership, F10 Overdraw, Law 3 CLOCK.sim pause invariance); 61/61 tests, sim:all, sim:resets, bench:v6 & single-file build PASS

@@ -8,6 +8,15 @@ The application lives in **`city-break-sandbox-specification/`**.
 
 ## Getting Started
 
+From the repository root (`my-ai-game`):
+
+```bash
+npm run install:game
+npm run dev
+```
+
+Or directly inside `city-break-sandbox-specification/`:
+
 ```bash
 cd city-break-sandbox-specification
 npm ci
@@ -33,7 +42,7 @@ npm run preview
 | `npm run sim -- base\|roof\|nuke` | Headless downtown tower collapse simulation + reset check |
 | `npm run sim:all` | Exercise all weapons, disasters, and vehicles headless + leak check |
 | `npm run sim:resets` | Run 100 consecutive destroy-and-reset cycles (pass a count arg to override) |
-| `npm run bench:v6` | Run v6.0 Part IX 600-frame headless CPU protocol, Q1 mass gate, Q5 check & 3 heap readings |
+| `npm run bench:v6` | Run v6.0/v6.5 Part IX & XIV 600-frame headless CPU protocol, Q1/Q5 & G1–G5 gates, and 3 heap readings |
 
 ## Controls
 
@@ -41,7 +50,13 @@ npm run preview
 - **Tools:** Click a tool on the right panel or press `1`–`9` (`1` Hammer, `2` Shaped Charge, `3` Incendiary, `4` Extinguisher, `5` TNT, `6` C4, `7` Rocket, `8` Missile, `9` Nuke), adjust the power slider (`0.5x`–`2.0x`), and click (or hold-drag for Orbital Laser) on the city. Press `Esc` to disarm / exit vehicle / pause.
 - **Vehicles:** Click any active traffic vehicle with no tool armed to hijack it, or spawn one from the Vehicle category (`Tank`, `Car`, `Helicopter`, `Plane`, `Saucer`, `Gunship`). Press `X` or `Esc` to exit. Plane supports `Z` zoom and `T` thermal view; Gunship uses `1`–`3` for weapon stations.
 - **Structural inspection & shortcuts:** Hold **`TAB`** for structural load-path cutaway (with hover collapse-prediction ghost) · `G` detonate placed TNT/C4 · `Z` toggle slow motion · `C` cinematic wide shot · `V` cycle lighting setup (Overcast 09:00 / Hard Sun 14:00 / Low Sun 18:30 / Night Fire-Lit) · `U` cycle weather (Clear / Rain / Storm) · `Backspace` reset city.
-- **Diagnostics & v6.0 Shader Debug Views:** `F1` performance line (`med / p99 / >33 ms`) · `F2` structure/thermal HUD · `F3` Structure roles (`Shift+F3` 1.8 m reference cube) · `F4` Condition (`Shift+F4` G1–G7 geometry audit) · `F5` Root depth · `F6` Damage · `F7` Albedo flat · `F8` Texture fetch heat map · `F9` / `Shift+F1` full stats panel.
+- **Diagnostics & v6.5 Shader Atlas Debug Views (`F3`–`F10`):** `F1` performance line (`med / p99 / >33 ms`) · `F2` structure/thermal HUD · `F3` Structure roles (`Shift+F3` 1.8 m reference cube) · `F4` Condition (`Shift+F4` G1–G7 geometry audit) · `F5` Root depth · `F6` Damage · `F7` Albedo flat · `F8` `#ifdef DEBUG_FETCHES` per-shader fetch budget map · `F9` Emissive Ownership (`Shift+F9` / `Shift+F1` full stats panel) · `F10` Overdraw heat map.
+
+## v6.5 Highlights — *The Shader Atlas*
+
+- **17-File Canonical `/shaders/` Architecture & Three Laws:** Dedicated GLSL modules (`shared.glsl`, `brdf.glsl`, `heat.glsl`, `field.glsl`, `conc.glsl`, `masn.glsl`, `stel.glsl`, `glas.glsl`, `tmbr.glsl`, `dust.glsl`, `embr.glsl`, `deca.glsl`, `sky.glsl`, and `post/{upsample,bloom_down,bloom_up,grade}.glsl`) bound to the closed 11-number simulation input contract (`N1..N11`). Enforces Law 1 (`// SERVES:` on line 1 across 16 files; `glas.glsl` carries the sole `// DECORATIVE: rain on window` exception), Law 2 (damage irreversibility & Reverser decal sync), and Law 3 (`CLOCK.sim` pause invariance).
+- **Strict Per-Shader Fetch Budgets & Two-Lobe BRDF:** Enforces tighter v6.5 texture-fetch caps (`conc <= 5`, `masn <= 6`, `stel <= 6`, `glas <= 4`, `tmbr <= 5`, `dust <= 9` sole documented exception, `deca <= 3`, `embr <= 1`, `sky = 0`), per-material grazing Fresnel ceilings (`CONCRETE 0.15`, `MASONRY 0.18`, `STEEL 0.90`, `GLASS 1.00`, `TIMBER 0.20`), contact AO floor (`>= 0.35`), 6-stop linear blackbody ramp (`300–1100 °C`, non-fire emission `<= 0.18`), and 8 instant debug views (`F3`–`F10`).
+- **Shared Atlas Textures & Disjoint 3-Scale Damage:** Boot-generated `512×512` RGBA8 Noise Atlas (`1 MB`, 0 runtime writes), `64×64` 5 Hz RGBA8 Field Atlas (heat / smoke / wind / moisture), `128`-face environment cube (`<= 4/min`), half-res RGBA8 Structure Buffer + 9-tap depth-aware bilateral upsample, baked `2 cm` `aEdgeDist` bevel wear, and a `2,000`-slot end-origin `MesoDecalPool` (`10 cm–3 m`, oriented along root-depth gradient) strictly disjoint from Micro (`<10 cm`) and Macro (`>3 m`).
 
 ## v6.0 Highlights — *The Weight and the Light*
 

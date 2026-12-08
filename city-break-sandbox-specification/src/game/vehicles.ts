@@ -21,7 +21,7 @@ const sharedSaucerDisc = new THREE.SphereGeometry(1, 24, 12);
 const sharedSaucerDome = new THREE.SphereGeometry(1, 20, 12);
 const sharedSaucerLamp = new THREE.SphereGeometry(0.2, 6, 6);
 const sharedSightMat = new THREE.LineBasicMaterial({ color: 0xff2020, transparent: true, opacity: 0.8 });
-const sharedSaucerDomeMat = new THREE.MeshStandardMaterial({ color: 0x7ee0ff, emissive: 0x2a9fc0, emissiveIntensity: 1, transparent: true, opacity: 0.8 });
+const sharedSaucerDomeMat = new THREE.MeshStandardMaterial({ color: 0x7ee0ff, emissive: 0x2a9fc0, emissiveIntensity: 0.18, transparent: true, opacity: 0.8 });
 const sharedSaucerLampMat = new THREE.MeshBasicMaterial({ color: 0xffd060 });
 
 const getStdMat = (c: number, r = 0.6, m = 0.3) => {
