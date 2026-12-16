@@ -1,0 +1,44 @@
+================================================================================
+v6.6 BLACK-SCREEN ROOT CAUSE & FIX (2026-12-16)
+================================================================================
+REPORT: live https://commandman4.github.io/my-ai-game/ rendered a pure black page
+(tab title showed v6.6 -> HTML loaded; zero UI -> module-scope crash).
+
+ROOT CAUSE (src/game/glslLoader.ts, inherited from v6.5):
+  const _viteGlob = typeof (import.meta).glob === 'function'
+    ? (import.meta).glob('../../shaders/**/*.glsl', { query: '?raw', import: 'default', eager: true })
+    : {};
+  Vite rewrites import.meta.glob(...) CALLS at build time (the inlined shader strings
+  were present in the bundle: 20 x '// SERVES:' markers), but it does NOT rewrite the
+  typeof CHECK. In every browser `typeof import.meta.glob` evaluates to "undefined",
+  so the ternary always took the {} branch: the inlined content was dead code, every
+  getGlsl() missed, the node:fs fallback cannot run in a browser, and loadShaderSource
+  threw "Unable to load shader shared.glsl" at MODULE LOAD - killing the app before
+  any DOM/canvas/React existed. Pure black page with a loaded <title>.
+  Headless gates stayed green because Node/tsx takes the node:fs fallback path.
+
+REPRO (jsdom + stubbed WebGL, scripts/verify_bundle.mjs harness):
+  BEFORE fix: SCRIPT 0 THREW Error: Unable to load shader shared.glsl
+              body children: 1, canvas present: false, body text: (empty)
+  AFTER  fix: SCRIPT 0 evaluated (5,682,845 chars)
+              canvas present: true, React UI mounted (WebGL2 requirement screen
+              under stubbed GL = graceful path; real WebGL2 runs the game)
+
+FIX (src/game/glslLoader.ts): call the glob directly inside try/catch - Vite rewrites
+  the call syntactically (build + dev); tsx/Node throws and uses the node:fs fallback.
+  try { _viteGlob = (import.meta as any).glob('../../shaders/**/*.glsl', { query: '?raw', import: 'default', eager: true }) || {}; }
+  catch { _viteGlob = {}; }
+
+REGRESSION GATE (permanent, wired into `npm run build` -> CI):
+  scripts/verify_bundle.mjs asserts on the BUILT artifact:
+   1. >= 17 inline '// SERVES:' markers (shader sources truly inlined)
+   2. no residual 'import.meta.glob' text (glob truly transformed)
+   3. jsdom boot smoke: bundle evaluates without shader-load errors and reaches
+      canvas creation (app construction starts)
+  VERIFY_BUNDLE PASS: 20 inline SERVES markers, glob transformed, boot smoke
+  reached canvas creation
+
+P5 NOTE (process gap that let this ship): v6.5 verification left G6 (GPU) and G7
+(human/browser) OPEN and "npm run build PASS" only proved COMPILATION, never a
+boot of the built artifact. The build chain now boots the artifact itself.
+================================================================================

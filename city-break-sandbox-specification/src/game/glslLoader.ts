@@ -18,12 +18,19 @@ function loadShaderSource(relPath: string, viteInline?: string): string {
   throw new Error(`Unable to load shader ${relPath}`);
 }
 
-// Vite replaces `import.meta.glob('../../shaders/**/*.glsl', { query: '?raw', import: 'default', eager: true })`
-// at build time with a literal object of inlined strings; in tsx `import.meta.glob` is undefined!
-const _viteGlob: Record<string, string> =
-  typeof (import.meta as any).glob === 'function'
-    ? (import.meta as any).glob('../../shaders/**/*.glsl', { query: '?raw', import: 'default', eager: true })
-    : {};
+// Vite replaces `import.meta.glob('../../shaders/**/*.glsl', ...)` at build time with a
+// literal object of inlined strings. IMPORTANT: do NOT guard the call behind
+// `typeof import.meta.glob === 'function'` — the typeof check itself is NOT rewritten by
+// the bundler, evaluates to "undefined" in the browser, and permanently shadows the
+// inlined object (v6.6 black-screen root cause). Call it directly and catch: Vite
+// rewrites the call syntactically (build + dev), while tsx/Node throws and falls back.
+let _viteGlob: Record<string, string> = {};
+try {
+  _viteGlob =
+    (import.meta as any).glob('../../shaders/**/*.glsl', { query: '?raw', import: 'default', eager: true }) || {};
+} catch {
+  _viteGlob = {}; // headless Node / tsx: use the node:fs fallback above
+}
 
 function getGlsl(relPath: string): string {
   const key = `../../shaders/${relPath}`;
