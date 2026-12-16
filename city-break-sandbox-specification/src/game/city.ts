@@ -6,6 +6,7 @@ import * as THREE from 'three';
 import { DISTRICTS, WORLD, SCALE_TABLE } from './config';
 import { G, genRng, clamp, bus } from './core';
 import { finalize, W } from './pieces';
+import { mesoDecals } from './shaderAtlas';
 import { getTexturePack } from './textures';
 import * as B from './buildings';
 
@@ -265,7 +266,7 @@ function buildGround(scene: THREE.Scene) {
   g.setIndex(new THREE.BufferAttribute(idx, 1));
   g.computeVertexNormals();
 
-  // Regular UV PBR maps on ground (not triplanar — Section 5.4)
+  // Regular UV PBR maps on ground (not triplanar — Section 5.4) + v6.5 FieldAtlas wetness/heat & F3-F10 debug routing
   const pack = getTexturePack();
   const gMat = new THREE.MeshStandardMaterial({
     vertexColors: true,
@@ -276,6 +277,51 @@ function buildGround(scene: THREE.Scene) {
     roughness: 0.92,
     metalness: 0.02,
   });
+  gMat.onBeforeCompile = (shader: any) => {
+    shader.uniforms.uFieldTex = W.uniforms.uFieldTex;
+    shader.uniforms.uHeatBounds = W.uniforms.uHeatBounds;
+    shader.uniforms.uDebugView = W.uniforms.uDebugView;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vGroundWp;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGroundWp = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+uniform sampler2D uFieldTex;
+uniform vec4 uHeatBounds;
+uniform float uDebugView;
+varying vec3 vGroundWp;`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+float gFetches = 3.0;
+float gHeat = 0.0;
+float gWet = 0.0;
+if (uHeatBounds.z > 1.0) {
+  vec2 guv = (vGroundWp.xz - uHeatBounds.xy) / uHeatBounds.zw;
+  if (guv.x > 0.0 && guv.x < 1.0 && guv.y > 0.0 && guv.y < 1.0) {
+    vec4 gf = texture2D(uFieldTex, guv);
+    gFetches += 1.0;
+    gHeat = gf.r;
+    gWet = gf.a;
+    diffuseColor.rgb *= mix(1.0, 0.76, gWet * 0.75);
+  }
+}`)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+roughnessFactor = clamp(roughnessFactor * mix(1.0, 0.48, gWet), 0.14, 0.98);`)
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+totalEmissiveRadiance += min(vec3(0.18), vec3(1.0, 0.36, 0.06) * gHeat * 0.22);`)
+      .replace('#include <opaque_fragment>', `#include <opaque_fragment>
+if (uDebugView > 0.5) {
+  int dv = int(floor(uDebugView + 0.5));
+  if (dv == 1) gl_FragColor.rgb = vec3(0.12, 0.14, 0.16);
+  else if (dv == 2) gl_FragColor.rgb = vec3(1.0);
+  else if (dv == 3) gl_FragColor.rgb = vec3(0.08, 0.14, 0.38);
+  else if (dv == 4) gl_FragColor.rgb = vec3(0.06, 0.05, 0.05);
+  else if (dv == 5) gl_FragColor.rgb = diffuseColor.rgb;
+  else if (dv == 6) gl_FragColor.rgb = gFetches <= 4.5 ? vec3(0.15, 0.85, 0.28) : vec3(0.95, 0.72, 0.12);
+  else if (dv == 7) gl_FragColor.rgb = vec3(max(totalEmissiveRadiance.r, max(totalEmissiveRadiance.g, totalEmissiveRadiance.b)) * 0.65 + 0.02);
+  else if (dv == 8) gl_FragColor.rgb = vec3(0.08, 0.16, 0.34);
+}`);
+  };
+  gMat.customProgramCacheKey = () => 'citybreak-v65-ground';
   const m = new THREE.Mesh(g, gMat);
   m.name = 'ground';
   m.userData.skipWinding = true; // open heightfield terrain
@@ -774,6 +820,7 @@ export function buildCity(scene: THREE.Scene) {
   }
   buildRoadGraph();
   finalize(0, 0);
+  mesoDecals.init(scene, W.uniforms.uDebugView);
   void bus;
   return W;
 }

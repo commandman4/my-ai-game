@@ -1,0 +1,18 @@
+{
+  "name": "my-ai-game",
+  "version": "6.5.0",
+  "private": true,
+  "description": "City Break v6.5 — Port Meridian (The Shader Atlas) 3D destruction sandbox",
+  "scripts": {
+    "install:game": "npm --prefix city-break-sandbox-specification ci",
+    "dev": "npm --prefix city-break-sandbox-specification run dev",
+    "build": "npm --prefix city-break-sandbox-specification run build",
+    "preview": "npm --prefix city-break-sandbox-specification run preview",
+    "typecheck": "npm --prefix city-break-sandbox-specification run typecheck",
+    "test": "npm --prefix city-break-sandbox-specification test",
+    "sim": "npm --prefix city-break-sandbox-specification run sim",
+    "sim:all": "npm --prefix city-break-sandbox-specification run sim:all",
+    "sim:resets": "npm --prefix city-break-sandbox-specification run sim:resets",
+    "bench:v6": "npm --prefix city-break-sandbox-specification run bench:v6"
+  }
+}

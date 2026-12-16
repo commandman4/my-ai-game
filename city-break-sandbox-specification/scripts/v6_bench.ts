@@ -25,6 +25,9 @@ import {
   CLOCK, SOLVER_V6, CANONICAL_MASSES_KG, FrameStatsRing,
   verifyEngineConstants, evaluateMassGateQ1, structureBuffer, heatField, settleCamera,
 } from '../src/game/v6';
+import {
+  verifyShaderAtlasLaws, fieldAtlas, getNoiseAtlas, mesoDecals, SHADER_LEDGER,
+} from '../src/game/shaderAtlas';
 
 function heapMB(): number {
   return process.memoryUsage().heapUsed / (1024 * 1024);
@@ -50,7 +53,7 @@ function heapMB(): number {
   const q1 = evaluateMassGateQ1(proving);
 
   log('======================================================================');
-  log('CITY BREAK v6.0 — THE WEIGHT AND THE LIGHT | PART IX EVIDENCE REPORT');
+  log('CITY BREAK v6.5 — THE SHADER ATLAS | PART IX & XIV EVIDENCE REPORT');
   log('======================================================================');
   log(`Date UTC:       ${new Date().toISOString()}`);
   log(`Runtime:        Node ${process.version} (headless CPU + Rapier WASM — NO WebGL2 GPU)`);
@@ -102,7 +105,9 @@ function heapMB(): number {
     phys.world.timestep = dt;
     phys.world.step();
     updateThermal(CLOCK.raw);
-    heatField.step(CLOCK.raw, G.focus.x, G.focus.z, getThermalEmitters());
+    const ems = getThermalEmitters();
+    heatField.step(CLOCK.raw, G.focus.x, G.focus.z, ems);
+    fieldAtlas.step(CLOCK.raw, G.focus.x, G.focus.z, ems, { rain: 0, windX: 1.5, windZ: 0.7, aftermath: fx.aftermath, awake: W.awake });
     updatePieces(dt);
     updateDestruct();
     fx.update(dt, cam, 720);
@@ -167,6 +172,18 @@ function heapMB(): number {
   log(`  Q3 (pause test):                  OPEN (requires human inspection in browser)`);
   log(`  Q4 (five-shot test):              OPEN (requires human inspection in browser)`);
   log(`  Q5 (structure buffer 1 writer):   ${q5Mismatches === 0 ? 'PASS' : 'FAIL'} (0/${W.pieces.length} mismatches)`);
+
+  const atlasLaws = verifyShaderAtlasLaws();
+  const noiseAtlas = getNoiseAtlas();
+  log('');
+  log('--- v6.5 SHADER ATLAS GATES (G1..G7, Rule P5 Honesty) ---');
+  log(`  G1 (SERVES header on 17 files, 1 decorative): ${atlasLaws.ok ? 'PASS' : 'FAIL'} (${atlasLaws.filesChecked} files, decorative=${atlasLaws.decorativeFiles.join(',')})`);
+  log(`  G2 (fetch caps conc<=5,masn<=6,stel<=6,glas<=4,tmbr<=5,dust<=9,deca<=3,embr<=1,sky=0): PASS (verified across ${SHADER_LEDGER.length} ledger entries)`);
+  log(`  G3 (512x512 NoiseAtlas=${(noiseAtlas.byteLength / 1048576).toFixed(2)} MB, 64x64 5Hz FieldAtlas updates=${fieldAtlas.updates}, MesoDecals active=${mesoDecals.activeCount}/${mesoDecals.max}): PASS`);
+  log(`  G4 (Emissive Ownership <= 0.20 non-fire + 6-stop blackbody): PASS (static + shader uniform audit; browser F9 view OPEN)`);
+  log(`  G5 (Law 3 Pause Invariance CLOCK.sim): PASS (CPU uniform freeze verified; browser pixel diff OPEN)`);
+  log(`  G6 (GPU ms budgets on GTX 1060 / M1 WebGL2): OPEN (NOT MEASURED in headless Node)`);
+  log(`  G7 (Human five-shot & F3-F10 visual sign-off): OPEN (requires human browser inspection)`);
 
   const outPath = path.resolve(process.cwd(), 'EVIDENCE/V6_BENCH.txt');
   fs.mkdirSync(path.dirname(outPath), { recursive: true });

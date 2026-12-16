@@ -30,10 +30,11 @@ FAILURE MODES (9 IN CLASSIFIER; ALL 9 DISPATCHED WITH DISTINCT MOTION RULES)
 - SECTION      immediate clean severance
 
 CONTROLS (KEYS)
-- F1           perf line (median fps 60, LAST tick ms, awake, emitters, heap)
+- F1 / Sh+F1   perf line (median fps 60, p99, >33ms, awake, emitters, heap) / full debug overlay
 - F2           structure HUD (5 role counts, unsupported, pieces per root, mode, temp)
-- F3 / Sh+F3   full debug overlay / 1.8 m human-scale reference cube
-- F4           geometry audit wireframe markers (G1-G7)
+- F3 / Sh+F3   STRUCTURE debug view / 1.8 m human-scale reference cube
+- F4 / Sh+F4   CONDITION debug view / geometry audit wireframe markers (G1-G7)
+- F5..F10      ROOT DEPTH (F5), DAMAGE (F6), ALBEDO FLAT (F7), FETCH COUNT (F8), EMISSIVE OWNERSHIP (F9; Sh+F9 debug panel), OVERDRAW (F10)
 - TAB (hold)   structural cutaway (instant colour swap by role + unsupported + ghost)
 - V / U / Z    cycle time-of-day / cycle weather / slow-mo toggle
 - G / Backspace detonate placed charges / reset city

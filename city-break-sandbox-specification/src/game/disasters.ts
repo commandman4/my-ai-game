@@ -2,11 +2,11 @@
 // Natural disasters: sustained behaviours that you invoke but cannot aim.
 import * as THREE from 'three';
 import { rnd, rr, bus, clamp, phys } from './core';
+import { PROJECTILE_GRAVITY } from './v6';
 import { CG_WORLD } from './groups';
 import { fx } from './fx';
 import { audio } from './audio';
 import { boom, damagePiece, quakeTick, ignite, quenchWave, dynamicInRadius } from './destruct';
-import { PROJECTILE_GRAVITY } from './v6';
 import { queryStanding, cullPiece } from './pieces';
 import { addStat } from './stats';
 import { vehicles } from './vehicles';

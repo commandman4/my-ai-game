@@ -13,6 +13,7 @@ import {
   formatAfterReport, strengthAt, thermalStage, toStructMat, triggerHesitation,
 } from './structure';
 import { fx } from './fx';
+import { mesoDecals } from './shaderAtlas';
 import { audio } from './audio';
 import { addStat, unlock } from './stats';
 
@@ -235,7 +236,12 @@ export function damagePiece(p: any, e: number, src: string, cx: number, cy: numb
     if (p.cladding) recordReport(p.b, 'Cladding removed - no structural effect.', 'NONE');
     return true;
   }
-  if (f > 0.02) setColor(p);
+  if (f > 0.02) {
+    setColor(p);
+    if (!p.demoted && f > 0.14 && p.dmg < 0.99) {
+      mesoDecals.spawnOnPiece(p, p.dmg > 0.52 ? 1 : 0);
+    }
+  }
   return false;
 }
 
@@ -871,7 +877,10 @@ function stepOneThermalTick(h: number) {
     const k = sm === 'TIMBER' ? Math.max(0, p.timberMass ?? 1) : strengthAt(p.mat, p.temp);
     const prevCond = p.cond ?? 1;
     p.cond = Math.min(prevCond, k);
-    if (!p.demoted && (Math.abs(p.cond - prevCond) > 0.005 || stg >= 2)) setColor(p);
+    if (!p.demoted && (Math.abs(p.cond - prevCond) > 0.005 || stg >= 2)) {
+      setColor(p);
+      if (stg >= 3 && prevCond > 0.72 && p.cond <= 0.72) mesoDecals.spawnOnPiece(p, 2);
+    }
 
     // Stage 4: FAILING thresholds (GLASS thermal shock 280 C, TIMBER <40% mass, structural cond <= 0.25)
     const shouldFail =

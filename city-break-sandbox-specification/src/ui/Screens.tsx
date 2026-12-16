@@ -48,16 +48,16 @@ export function Screens() {
         <div className="text-center">
           <div className="text-[11px] uppercase tracking-[0.5em] text-slate-300">Destruction sandbox</div>
           <h1 className="text-6xl sm:text-8xl font-black tracking-tight text-white" style={{ textShadow: '0 4px 30px rgba(255,120,50,.6)' }}>CITY BREAK</h1>
-          <div className="text-slate-200 mt-1 tracking-widest">PORT MERIDIAN · v6.0 · 3.24 KM²</div>
-          <div className="text-[10px] uppercase tracking-[0.35em] text-amber-300/90 mt-0.5">The Weight and the Light</div>
+          <div className="text-slate-200 mt-1 tracking-widest">PORT MERIDIAN · v6.5 · 3.24 KM²</div>
+          <div className="text-[10px] uppercase tracking-[0.35em] text-amber-300/90 mt-0.5">The Shader Atlas</div>
         </div>
         <div className="glass rounded-2xl p-5 text-center max-w-md w-full">
           <div className="text-[10px] uppercase tracking-widest text-slate-400">Lifetime damage</div>
           <Money value={damage} className="text-4xl font-black text-orange-400 tabular-nums" />
           <div className="text-xs text-slate-300 mt-3 leading-relaxed">
             Drag to orbit · wheel zooms toward the cursor · right-drag pans · WASD/QE/RF move<br />
-            Real structural mass · 9 failure modes · blackbody thermal fire · hold TAB cutaway<br />
-            F1 perf · F2 structure · F3–F8 shader views · F9 stats · V lighting · U weather · Z slow-mo · G detonate
+            Real structural mass · 9 failure modes · 6-stop blackbody fire · hold TAB cutaway<br />
+            F1 perf · F2 structure · F3–F10 shader atlas views · Sh+F9 stats · V lighting · U weather · Z slow-mo
           </div>
           <div className="flex gap-2 justify-center mt-4 flex-wrap">
             <button className="hud-btn on text-base" disabled={!ready} onClick={() => game.start()}>{ready ? 'Play' : loadMsg}</button>
@@ -145,10 +145,18 @@ export function Screens() {
         <div className="mt-3 flex gap-2 flex-wrap">
           <button className="hud-btn" onClick={() => ui.set({ showPerf: !ui.get().showPerf })}>Perf line (F1)</button>
           <button className="hud-btn" onClick={() => ui.set({ showStruct: !ui.get().showStruct })}>Structure HUD (F2)</button>
-          <button className="hud-btn" onClick={() => ui.set({ showDebug: !showDebug })}>Debug (F3)</button>
+          <button className="hud-btn" onClick={() => ui.set({ showDebug: !showDebug })}>Debug (Shift+F9)</button>
           <button className="hud-btn" onClick={() => game.toggleRefCube()}>1.8m cube (Shift+F3)</button>
-          <button className="hud-btn" onClick={() => game.toggleAudit()}>Geo audit (F4)</button>
+          <button className="hud-btn" onClick={() => game.toggleAudit()}>Geo audit (Shift+F4)</button>
           <button className="hud-btn" onClick={() => game.setScreen('reset')}>Wipe progress…</button>
+        </div>
+        <div className="mt-2 flex gap-1.5 flex-wrap items-center text-[11px]">
+          <span className="text-slate-400 mr-1">Shader Atlas Views:</span>
+          {[1, 2, 3, 4, 5, 6, 7, 8].map((id) => (
+            <button key={id} className="hud-btn !px-2 !py-0.5 text-[10px]" onClick={() => game.setDebugView(id)}>
+              F{id + 2}
+            </button>
+          ))}
         </div>
       </Frame>
     );
