@@ -1,11 +1,11 @@
 ======================================================================
-CITY BREAK v6.5 — THE SHADER ATLAS | PART IX & XIV EVIDENCE REPORT
+CITY BREAK v6.6 — THE PHYSICS FIX PASS | PART IX & XIV EVIDENCE REPORT
 ======================================================================
-Date UTC:       2026-12-16T16:00:23.721Z
+Date UTC:       2026-12-16T16:41:16.357Z
 Runtime:        Node v22.22.3 (headless CPU + Rapier WASM — NO WebGL2 GPU)
 Three.js:       r187 | Rapier: 0.21.0
 Tier simulated: medium (logic/physics/structure/heatfield; GPU NOT MEASURED)
-World:          17089 pieces, 1367 buildings, boot=1020.3 ms
+World:          17089 pieces, 1367 buildings, boot=964.6 ms
 C-19 constants: ALL 12 PRESENT
 
 --- GATE Q1: REAL MASS & RATIO (>= 10:1 required) ---
@@ -22,17 +22,17 @@ Checked 17089 pieces against GPU aStruct buffer: mismatches=0 -> PASS
 --- PART IX: 600-FRAME HEADLESS CPU PROTOCOL (10 COLLAPSES + FIRE) ---
 Frames measured: 600 | Collapses triggered: 10 | Peak awake: 110/1200
 HeatField 64x64 updates: 55 (5 Hz = 200 ms cadence)
-CPU tick median:  2.992 ms
-CPU tick p99:     17.600 ms
-CPU tick max:     41.242 ms
-Frames > 33 ms:   2
+CPU tick median:  2.942 ms
+CPU tick p99:     16.342 ms
+CPU tick max:     22.002 ms
+Frames > 33 ms:   0
 GPU frame time:   NOT MEASURED (headless Node — estimated only, requires real WebGL2 browser)
 
 --- 3 HEAP READINGS (heapUsed, Node V8) ---
-  1. After warm-up (120 frames):  83.05 MB
-  2. After 3+ collapses (f=220):  78.81 MB
-  3. After 10 collapses (f=600):  82.33 MB
-  Delta (warm-up -> 10 collapses): -0.72 MB
+  1. After warm-up (120 frames):  73.97 MB
+  2. After 3+ collapses (f=220):  71.41 MB
+  3. After 10 collapses (f=600):  77.33 MB
+  Delta (warm-up -> 10 collapses): +3.37 MB
 
 --- v6.0 GATE STATUS SUMMARY (Rule P5 Honesty) ---
   Q1 (mass ratio >= 10:1):          PASS (verified in CPU & live Rapier WASM)
