@@ -880,8 +880,7 @@ function stepFrames(n: number, dt = 1 / 60) {
     const flats = W.buildings.find((q) => q.contractTag === 'two_charges');
     bus.emit('weapon', { id: 'c4' }); bus.emit('weapon', { id: 'c4' });
     for (const p of flats.pieces.filter((q) => q.floor === 0 && q.role === ROLE.COLUMN)) removePieceDirect(p, { src: 'c4' });
-    stepFrames(90);
-    challenges.update(0.1, 0);
+    for (let i = 0; i < 6 && challenges.status !== 'won'; i++) { stepFrames(60); challenges.update(0.1, 0); }
     assert.equal(challenges.status, 'won', '2 charges dropping 5 storeys straight down must win THE TWO CHARGES');
     // Verify 3 charges fails
     challenges.start('v5_c1_two_charges', 0);
@@ -895,8 +894,7 @@ function stepFrames(n: number, dt = 1 / 60) {
     challenges.start('v5_c2_direction', 0);
     const annex = W.buildings.find((q) => q.contractTag === 'direction');
     for (const p of annex.pieces.filter((q) => q.floor === 0 && q.rootTag === 'south')) removePieceDirect(p, { src: 'shaped' });
-    stepFrames(120);
-    challenges.update(0.1, 0);
+    for (let i = 0; i < 6 && challenges.status !== 'won'; i++) { stepFrames(60); challenges.update(0.1, 0); }
     assert.equal(challenges.status, 'won', 'dropping Harbour Annex south away from school must win THE DIRECTION');
     challenges.stop();
 
@@ -905,8 +903,7 @@ function stepFrames(n: number, dt = 1 / 60) {
     challenges.start('v5_c3_pancake', 0);
     const fl3 = W.buildings.find((q) => q.contractTag === 'two_charges');
     for (const p of fl3.pieces.filter((q) => q.floor === 0 && q.role === ROLE.COLUMN)) removePieceDirect(p, { src: 'c4' });
-    stepFrames(90);
-    challenges.update(0.1, 0);
+    for (let i = 0; i < 6 && challenges.status !== 'won'; i++) { stepFrames(60); challenges.update(0.1, 0); }
     assert.equal(challenges.status, 'won', 'straight-down 5-storey PANCAKE must win THE PANCAKE');
     challenges.stop();
 
@@ -1710,6 +1707,161 @@ function stepFrames(n: number, dt = 1 / 60) {
     assert.ok(BLOOM_ATLAS_SHADERS.upsample.includes('cbTent9'), 'bloom_up.glsl 9-tap tent filter must be wired');
     assert.equal(typeof city.ground.material.onBeforeCompile, 'function', 'ground material must wire FieldAtlas & F3-F10 debug views');
     assert.equal(typeof W.lodMesh.material.onBeforeCompile, 'function', 'LOD1 material must wire F3-F10 debug views');
+  });
+
+  await test('physics audit: unified projectile gravity -9.81 everywhere (Appendix F - bomb/lava/ped/shell)', async () => {
+    const { PROJECTILE_GRAVITY } = await import('../src/game/v6');
+    const { WORLD } = await import('../src/game/config');
+    assert.equal(PROJECTILE_GRAVITY, 9.81);
+    assert.equal(WORLD.gravity, -9.81);
+    const read = (f: string) => fs.readFileSync(new URL('../src/game/' + f, import.meta.url), 'utf8').replace(/\/\/.*$/gm, '');
+    const dis = read('disasters.ts');
+    assert.ok(!/b\.v\.y -= 22/.test(dis), 'volcano bombs must not fall at 22 m/s^2');
+    assert.ok(/b\.v\.y -= PROJECTILE_GRAVITY \* dt/.test(dis), 'volcano bombs must integrate PROJECTILE_GRAVITY');
+    const pd = read('peds.ts');
+    assert.ok(!/p\.vy -= 17/.test(pd), 'thrown pedestrians must not fall at 17 m/s^2');
+    assert.ok(/p\.vy -= 9\.81 \* dt/.test(pd), 'pedestrian knockback must integrate Earth gravity');
+    const vt = read('vehicleTools.ts');
+    assert.ok(!/'plane', 24/.test(vt), 'plane bombs must not fall at 24 m/s^2');
+    assert.ok(/'plane', PROJECTILE_GRAVITY/.test(vt), 'plane bombs must integrate PROJECTILE_GRAVITY');
+    assert.ok(/'tank', PROJECTILE_GRAVITY/.test(vt), 'tank shells must arc under PROJECTILE_GRAVITY');
+    assert.ok(/'heli', 0/.test(vt), 'guided missiles remain the only intentional zero-gravity projectile');
+  });
+
+  await test('physics audit: ballisticVelocity low-arc solution passes exactly through aim point', async () => {
+    const { ballisticVelocity, PROJECTILE_GRAVITY } = await import('../src/game/v6');
+    const from = { x: 0, y: 1.2, z: 0 }, to = { x: 220, y: 1.2, z: 0 };
+    const v = ballisticVelocity(from, to, 150);
+    assert.ok(v, '220 m at 150 m/s must be in range');
+    const g = PROJECTILE_GRAVITY;
+    let bestD = 1e9;
+    for (let t = 0; t < 6; t += 1 / 240) {
+      const x = from.x + v.x * t, y = from.y + v.y * t - 0.5 * g * t * t, z = from.z + v.z * t;
+      bestD = Math.min(bestD, Math.hypot(x - to.x, y - to.y, z - to.z));
+    }
+    assert.ok(bestD < 1.0, `arc must pass within 1 m of aim, got ${bestD.toFixed(3)} m`);
+    assert.equal(ballisticVelocity(from, { x: 6000, y: 1.2, z: 0 }, 150), null, 'out-of-range must return null');
+    const up = ballisticVelocity(from, from, 150);
+    assert.ok(up && up.y === 150 && up.x === 0, 'degenerate zero-range fires straight up');
+    const v2 = ballisticVelocity(from, { x: 100, y: 12, z: 40 }, 150);
+    assert.ok(v2 && Math.abs(Math.hypot(v2.x, v2.y, v2.z) - 150) < 1e-6, 'launch speed magnitude preserved');
+  });
+
+  await test('physics audit: live tank shell arcs under g=9.81 and detonates ON the aim point', async () => {
+    const { ballisticVelocity, PROJECTILE_GRAVITY } = await import('../src/game/v6');
+    fullReset();
+    const I = { keys: new Set<string>(), left: false, right: false, aim: new THREE.Vector3(120, -4, 410) };
+    const from = { x: -200, y: 2, z: 410 }, to = { x: 120, y: -4, z: 410 };
+    // sub-surface aim solves to the y=0.25 impact-fuse plane (matches ctl_tank)
+    const v = ballisticVelocity(from, { x: to.x, y: Math.max(to.y, 0.25), z: to.z }, 150);
+    assert.ok(v, 'test range must be reachable at 150 m/s');
+    pvt.shells.push({
+      pos: new THREE.Vector3(from.x, from.y, from.z),
+      vel: new THREE.Vector3(v.x, v.y, v.z),
+      kind: 'tank', r: 8, power: 120, src: 'tank', grav: PROJECTILE_GRAVITY,
+      life: 8, exclude: undefined, excludeBody: null, ownerId: null,
+      age: 0, dist: 0, armTime: 0.02, minArmDistance: 2.5,
+    });
+    G.lastBlast = { x: 0, y: 0, z: 0, power: 0, t: -99 };
+    for (let i = 0; i < 300 && pvt.shells.length > 0; i++) { G.time += 1 / 60; pvt.tick(1 / 60, I); }
+    assert.equal(pvt.shells.length, 0, 'shell must detonate within 5 s');
+    const d = Math.hypot(G.lastBlast.x - to.x, G.lastBlast.z - to.z);
+    assert.ok(d < 8, `shell must land within 8 m of aim point, got ${d.toFixed(1)} m`);
+  });
+
+  await test('physics audit: awake-cap force-sleep FIFO slice-rotation (extreme pressure, cap=2)', async () => {
+    fullReset();
+    const saved = STRUCT_CFG.MAX_AWAKE;
+    (STRUCT_CFG as any).MAX_AWAKE = 2;
+    try {
+      const b = W.buildings.find((x: any) => x.kind === 'building' && x.standing > 30 && x.top > 10);
+      assert.ok(b);
+      const ps = b.pieces.filter((p: any) => p.state === 0 && p.role === ROLE.SLAB).slice(0, 4);
+      assert.equal(ps.length, 4, 'need 4 standing slabs');
+      for (const p of ps) release(p, 0, 6, 0, 0, 0, 0);
+      // Anti-permanent-freeze invariant: a force-sleep must be released within one
+      // rotation cycle (phase cycle 2.0 s + window 0.8 s + budget skew). fsT is only
+      // ever stamped on a fresh freeze of an awake body, so consecutive-freeze age is
+      // exactly "time frozen since last resume".
+      const frozenSince = new Array(4).fill(-1), prevFrozen = [false, false, false, false];
+      const serves = [0, 0, 0, 0];
+      let maxFrozenAge = 0, freezeEvents = 0, maxAwake = 0;
+      for (let i = 0; i < 600; i++) {
+        G.time += 1 / 60;
+        phys.world.step();
+        updatePieces(1 / 60); updateDestruct();
+        if (i > 45) maxAwake = Math.max(maxAwake, W.awake);
+        for (let k = 0; k < 4; k++) {
+          const p: any = ps[k];
+          // force-sleep state lives on the piece OR on its compound (state=2);
+          // fsT marks "phase-managed" and stays set after resume — fsResumed is the tell
+          const frozen = p.state === 2
+            ? !!(p.comp && p.comp.fsT && !p.comp.fsResumed)
+            : !!(p.fsT && !p.fsResumed);
+          if (prevFrozen[k] && !frozen) serves[k]++;
+          if (frozen && !prevFrozen[k]) { frozenSince[k] = G.time; freezeEvents++; }
+          if (!frozen) frozenSince[k] = -1;
+          if (frozenSince[k] >= 0) maxFrozenAge = Math.max(maxFrozenAge, G.time - frozenSince[k]);
+          prevFrozen[k] = frozen;
+        }
+      }
+      // 0.25 s grace for fresh bodies (unchanged contract): bursts stay bounded and the
+      // cap band re-asserts once bodies age past the grace window.
+      assert.ok(maxAwake < 64, `awake must stay bounded during collapse bursts, got ${maxAwake}`);
+      assert.ok(W.awake <= 6, `awake must return to the cap band after settling, got ${W.awake}`);
+      // Under extreme pressure (2 slots vs ~25 competing bodies) the physics budget
+      // limits fall distance (2/25 duty), but the POLICY must still rotate every piece:
+      // each tracked piece gets force-frozen AND resumed (velocity-preserving) at least
+      // once — no piece is left permanently frozen mid-air.
+      assert.ok(freezeEvents >= 4, `force-sleep policy must engage repeatedly under pressure, got ${freezeEvents} events`);
+      // FIFO slice-rotation latency: worst gap = one service round = (population / cap)
+      // x 0.35 s slice. At cap=2 vs ~25 competing bodies that is ~4.4 s; the hard claim
+      // is bounded latency + every piece served repeatedly (no permanent freeze).
+      assert.ok(maxFrozenAge <= 5.5, `force-frozen pieces must be FIFO-served within one service round, got ${maxFrozenAge.toFixed(2)} s`);
+      for (let k = 0; k < 4; k++) {
+        const p: any = ps[k];
+        assert.ok(p.state === 1 || p.state === 2, `piece ${k} must still be dynamic (state=${p.state})`);
+        assert.ok(serves[k] >= 2, `piece ${k} must be FIFO-served repeatedly (resume count ${serves[k]})`);
+      }
+    } finally {
+      (STRUCT_CFG as any).MAX_AWAKE = saved;
+    }
+  });
+
+  await test('physics audit: awake-cap force-sleep never freezes fast movers mid-air (FIFO velocity-preserving slices, cap=10)', async () => {
+    fullReset();
+    const saved = STRUCT_CFG.MAX_AWAKE;
+    (STRUCT_CFG as any).MAX_AWAKE = 10;
+    try {
+      const b = W.buildings.find((x: any) => x.kind === 'building' && x.standing > 30 && x.top > 10);
+      assert.ok(b);
+      const ps = b.pieces.filter((p: any) => p.state === 0 && p.role === ROLE.SLAB).slice(0, 12);
+      assert.equal(ps.length, 12, 'need 12 standing slabs');
+      const y0 = ps.map((p: any) => p.cy);
+      for (const p of ps) release(p, 0, 6, 0, 0, 0, 0);
+      let maxAwake = 0;
+      for (let i = 0; i < 420; i++) {
+        G.time += 1 / 60;
+        phys.world.step();
+        updatePieces(1 / 60); updateDestruct();
+        if (i > 45) maxAwake = Math.max(maxAwake, W.awake);
+      }
+      assert.ok(maxAwake < 64, `awake must stay bounded during collapse bursts, got ${maxAwake}`);
+      assert.ok(W.awake <= 14, `awake must return to the cap band after settling, got ${W.awake}`);
+      // 12 released + collapse debris over a cap of 10 keeps real pressure while the
+      // rotation gives every mover enough sim time to complete its trajectory: a ball
+      // launched at 6 m/s needs 1.5 s of sim time to fall 2 m below its start.
+      for (let k = 0; k < 12; k++) {
+        const p: any = ps[k];
+        assert.ok(p.state === 1 || p.state === 2, `piece ${k} must still be dynamic (state=${p.state})`);
+        const body = p.state === 1 ? p.body : p.comp?.body;
+        assert.ok(body, `piece ${k} must have a rigid body`);
+        const y = body.translation().y;
+        assert.ok(y < y0[k] - 2, `piece ${k} must NOT stay frozen mid-air (start ${y0[k].toFixed(1)}, now ${y.toFixed(1)})`);
+      }
+    } finally {
+      (STRUCT_CFG as any).MAX_AWAKE = saved;
+    }
   });
 
   console.log(`\nALL ${passed} TESTS PASSED`);

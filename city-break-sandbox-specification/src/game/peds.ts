@@ -121,7 +121,8 @@ export const peds: any = {
         }
       } else if (p.state === 'DOWN') {
         if (p.airborne) {
-          p.vy -= 17 * dt; p.x = clamp(p.x + p.vx * dt, -lim, lim); p.y += p.vy * dt; p.z = clamp(p.z + p.vz * dt, -lim, lim);
+          // Physics audit (Appendix F): thrown pedestrians fall under true Earth gravity
+          p.vy -= 9.81 * dt; p.x = clamp(p.x + p.vx * dt, -lim, lim); p.y += p.vy * dt; p.z = clamp(p.z + p.vz * dt, -lim, lim);
           p.tumble += dt * 9;
           if (p.y <= 0.3) { p.y = 0.3; p.airborne = false; p.timer = 3.0; p.tumble = Math.PI / 2; }
         } else {

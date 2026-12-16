@@ -2,6 +2,7 @@
 // Natural disasters: sustained behaviours that you invoke but cannot aim.
 import * as THREE from 'three';
 import { rnd, rr, bus, clamp, phys } from './core';
+import { PROJECTILE_GRAVITY } from './v6';
 import { CG_WORLD } from './groups';
 import { fx } from './fx';
 import { audio } from './audio';
@@ -145,14 +146,17 @@ export const disasters: any = {
       fx.rumbleAdd(0.45); fx.flash(d.x, top + 4, d.z, 4000, 0xff6a20);
       if (d.acc > 0.28) {
         d.acc = 0;
-        const a = rnd() * 6.283, sp = rr(18, 52) * Math.sqrt(d.m);
-        d.bombs.push({ p: new THREE.Vector3(d.x, top, d.z), v: new THREE.Vector3(Math.cos(a) * sp, rr(40, 70), Math.sin(a) * sp), pAcc: 0 });
+        // Physics audit (Appendix F): lava bombs arc under true Earth gravity. Launch
+        // speeds scaled by 1/sqrt(2.24) so trajectory shapes/ranges match the original
+        // design envelope while g = 9.81 (was 22 m/s^2 with full-speed launches).
+        const a = rnd() * 6.283, sp = rr(12, 35) * Math.sqrt(d.m);
+        d.bombs.push({ p: new THREE.Vector3(d.x, top, d.z), v: new THREE.Vector3(Math.cos(a) * sp, rr(27, 47), Math.sin(a) * sp), pAcc: 0 });
         audio.thump(0.3, 60);
       }
     }
     for (let i = d.bombs.length - 1; i >= 0; i--) {
       const b = d.bombs[i];
-      b.v.y -= 22 * dt; b.p.addScaledVector(b.v, dt);
+      b.v.y -= PROJECTILE_GRAVITY * dt; b.p.addScaledVector(b.v, dt);
       b.pAcc += dt;
       if (b.pAcc >= 1 / 30) {
         b.pAcc = Math.min(b.pAcc - 1 / 30, 1 / 30);

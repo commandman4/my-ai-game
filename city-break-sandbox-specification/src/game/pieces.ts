@@ -981,7 +981,7 @@ export function release(p: any, vx = 0, vy = 0, vz = 0, wx = 0, wy = 0, wz = 0, 
   d.setDensity(effDensity).setFriction(mat.friction ?? 0.75).setRestitution(mat.restitution ?? 0.08).setCollisionGroups(CG_DEBRIS);
   p.collider = w.createCollider(d, body);
   phys.colliderToPiece.set(p.collider.handle, p);
-  p.body = body; p.state = 1; p.moved = true; p._sagged = false; p.roots.length = 0; p.supported = false; p.demoted = false; p.t0 = G.time; p.synced = false; p.prevSp = 0; p.lowT = 0;
+  p.body = body; p.state = 1; p.moved = true; p._sagged = false; p.roots.length = 0; p.supported = false; p.demoted = false; p.t0 = G.time; p.synced = false; p.prevSp = 0; p.lowT = 0; p.fsT = 0;
   W.dynOrder.push(p); W.dynCount++; W.dirtyStruct = true; W.lastCollapseAt = G.time;
   afterLeave(p, quiet);
 }
@@ -1272,6 +1272,67 @@ export function updatePieces(dt: number) {
   W.frame++; W.puff = 14;
   let awake = 0;
   const order = W.dynOrder, f = W.frame, tnow = G.time;
+  // budget headroom for phased wakes (5% of the cap) — the end-of-frame cap
+  // loop trims any overshoot, so the hard limit holds exactly.
+  const wakeMargin = Math.floor(STRUCT_CFG.MAX_AWAKE * 0.05);
+  // Physics-audit fix: FIFO slice-rotation for cap force-sleeps (replaces any notion of
+  // permanent mid-air freezes). Frozen fast-movers queue for run-slices:
+  //   (1) HAND-OVER: while frozen bodies wait, runners whose protected slice (0.35 s of
+  //       continuous motion) is over freeze WITH exact velocity memory to free slots —
+  //       so with awake == cap exactly, slots still rotate;
+  //   (2) SERVICE: the longest-waiting frozen bodies wake (budget-limited, FIFO by
+  //       last-service time). Every service = a real 0.35 s motion slice; worst-case
+  //       service latency = (population / cap) × slice, and when pressure ends (no
+  //       waiters) resumed bodies run free until they settle. The hard cap holds exactly
+  //       and every frozen body keeps completing its trajectory in slices.
+  {
+    const SLICE = 0.35;
+    let waiters = 0;
+    for (let i = 0; i < order.length; i++) {
+      const p = order[i];
+      if (p.state === 1 && p.fsT && !p.fsResumed) waiters++;
+    }
+    if (waiters > 0) {
+      for (let i = 0; i < order.length && waiters > 0; i++) {
+        const p = order[i];
+        if (p.state !== 1 || !p.body || p.body.isSleeping()) continue;
+        if (tnow - p.t0 <= 0.25) continue;                      // fresh-body grace
+        if ((p.lowT || 0) > 0.05) continue;                     // nearly settled — leave be
+        if (p.fsT && p.fsResumed && tnow - (p.fsLastService || 0) < SLICE) continue; // protected slice
+        const v = p.body.linvel(), av = p.body.angvel();
+        p.fsVel = { x: v.x, y: v.y, z: v.z };
+        p.fsAng = { x: av.x, y: av.y, z: av.z };
+        p.fsT = tnow; p.fsResumed = false;
+        p.body.sleep();
+        waiters--;
+      }
+    }
+    let awakeNow = 0;
+    for (let i = 0; i < order.length; i++) {
+      const p = order[i];
+      if (p.state === 1 && p.body && !p.body.isSleeping()) awakeNow++;
+    }
+    const wakeBudget = STRUCT_CFG.MAX_AWAKE - wakeMargin;
+    const candidates: any[] = [];
+    for (let i = 0; i < order.length; i++) {
+      const p = order[i];
+      if (p.state !== 1 || !p.fsT || p.fsResumed) continue;
+      candidates.push(p);
+    }
+    if (candidates.length) {
+      candidates.sort((a, b) => (a.fsLastService || -1e12) - (b.fsLastService || -1e12));
+      for (const p of candidates) {
+        if (awakeNow >= wakeBudget) break;
+        const body = p.body;
+        body.wakeUp();
+        if (p.fsVel) body.setLinvel(p.fsVel, true);
+        if (p.fsAng) body.setAngvel(p.fsAng, true);
+        p.fsResumed = true; p.fsResumeFrame = f; p.fsLastService = tnow;
+        p.synced = false; p.lowT = 0;
+        awakeNow++;
+      }
+    }
+  }
   for (let i = 0; i < order.length; i++) {
     const p = order[i];
     if (p.state !== 1) continue;
@@ -1305,6 +1366,13 @@ export function updatePieces(dt: number) {
   for (let i = 0; i < W.compounds.length; i++) {
     const c = W.compounds[i];
     if (!c.body) continue;
+    // budget-limited resume for force-slept compounds (FIFO slice policy above paces them)
+    if (c.fsT && !c.fsResumed && awake < STRUCT_CFG.MAX_AWAKE - wakeMargin) {
+      c.body.wakeUp();
+      if (c.fsVel) c.body.setLinvel(c.fsVel, true);
+      if (c.fsAng) c.body.setAngvel(c.fsAng, true);
+      c.fsResumed = true; c.fsResumeFrame = f; c.synced = false;
+    }
     const asleep = c.body.isSleeping();
     if (asleep && c.synced) continue;
     c.synced = asleep;
@@ -1330,26 +1398,74 @@ export function updatePieces(dt: number) {
       c.prevSp = Math.max(sp, c.prevSp * 0.9);
     }
   }
-  // Constitutional awake-body cap (<= 1200): sleep oldest dynamic pieces first, never delete
-  if (awake > STRUCT_CFG.MAX_AWAKE) {
+  // Constitutional awake-body cap (<= 1200): sleep oldest pieces first, never delete.
+  // Backstop for the FIFO slice-rotation above: pass 1 sleeps bodies the settle detector
+  // has watched come to rest (physically honest); pass 2 freezes movers with exact
+  // velocity memory (the slice queue resumes the trajectory); pass 3 (relaxed) re-freezes
+  // even recently resumed bodies as absolute last resort, never one resumed THIS frame.
+  const enforceCap = (relaxed: boolean) => {
     let excess = awake - STRUCT_CFG.MAX_AWAKE;
+    if (excess <= 0) return;
+    const eligible = (p: any) =>
+      p.state === 1 && p.body && !p.body.isSleeping() && tnow - p.t0 > 0.25;
+    // pass 1: at-rest bodies (settle dwell accumulating) — physically honest sleep.
     for (let i = 0; i < order.length && excess > 0; i++) {
       const p = order[i];
-      if (p.state === 1 && p.body && !p.body.isSleeping() && tnow - p.t0 > 0.25) {
-        p.body.sleep();
-        excess--;
-        awake--;
-      }
+      if (!eligible(p)) continue;
+      if ((p.lowT || 0) < 0.2) continue;
+      p.body.sleep(); p.fsT = 0; p.fsResumed = false;
+      excess--; awake--;
+    }
+    // pass 2: movers (oldest first) — freeze WITH velocity memory for the slice queue.
+    for (let i = 0; i < order.length && excess > 0; i++) {
+      const p = order[i];
+      if (!eligible(p)) continue;
+      const v = p.body.linvel(), av = p.body.angvel();
+      p.fsVel = { x: v.x, y: v.y, z: v.z };
+      p.fsAng = { x: av.x, y: av.y, z: av.z };
+      p.fsT = tnow; p.fsResumed = false;
+      p.body.sleep();
+      excess--; awake--;
     }
     for (let i = 0; i < W.compounds.length && excess > 0; i++) {
       const c = W.compounds[i];
-      if (c.body && !c.body.isSleeping() && tnow - c.t0 > 0.5) {
-        c.body.sleep();
-        excess -= c.pieces.length;
-        awake = Math.max(0, awake - c.pieces.length);
-      }
+      if (!c.body || c.body.isSleeping() || tnow - c.t0 <= 0.5) continue;
+      const v = c.body.linvel(), av = c.body.angvel();
+      c.fsVel = { x: v.x, y: v.y, z: v.z };
+      c.fsAng = { x: av.x, y: av.y, z: av.z };
+      c.fsT = tnow; c.fsResumed = false;
+      c.body.sleep();
+      excess -= c.pieces.length;
+      awake = Math.max(0, awake - c.pieces.length);
     }
-  }
+    // pass 3 (relaxed only): last resort, never a body resumed THIS frame.
+    if (!relaxed) return;
+    for (let i = 0; i < order.length && excess > 0; i++) {
+      const p = order[i];
+      if (!eligible(p)) continue;
+      if (p.fsResumed && p.fsResumeFrame === f) continue;
+      const v = p.body.linvel(), av = p.body.angvel();
+      p.fsVel = { x: v.x, y: v.y, z: v.z };
+      p.fsAng = { x: av.x, y: av.y, z: av.z };
+      p.fsT = tnow; p.fsResumed = false;
+      p.body.sleep();
+      excess--; awake--;
+    }
+    for (let i = 0; i < W.compounds.length && excess > 0; i++) {
+      const c = W.compounds[i];
+      if (!c.body || c.body.isSleeping() || tnow - c.t0 <= 0.5) continue;
+      if (c.fsResumed && c.fsResumeFrame === f) continue;
+      const v = c.body.linvel(), av = c.body.angvel();
+      c.fsVel = { x: v.x, y: v.y, z: v.z };
+      c.fsAng = { x: av.x, y: av.y, z: av.z };
+      c.fsT = tnow; c.fsResumed = false;
+      c.body.sleep();
+      excess -= c.pieces.length;
+      awake = Math.max(0, awake - c.pieces.length);
+    }
+  };
+  enforceCap(false);
+  enforceCap(true); // last resort: keep the hard cap exactly
   W.awake = awake;
   cullTimer += dt;
   if (cullTimer > 0.5) { cullTimer = 0; cullToBudget(); }

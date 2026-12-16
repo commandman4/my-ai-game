@@ -180,6 +180,44 @@ export const SOLVER_V6 = {
   hesitationMaxHoldS: 0.25, // 250 ms
 } as const;
 
+// ---- Part I physics audit: unified projectile gravity (Appendix F: true Earth gravity) ----
+// EVERY ballistic subsystem in the game (world, bombs, lava bombs, thrown pedestrians,
+// tank shells) integrates under the same g. Guided/boosted flight (missiles) is the only
+// zero-gravity case and is explicitly labelled as thrust-compensated guidance.
+export const PROJECTILE_GRAVITY = 9.81;
+
+/**
+ * Ballistic launch velocity that carries a projectile from `from` to `to` under
+ * constant gravity `g` with fixed launch speed `speed` (low-arc solution).
+ * Returns null when the target is out of range at that speed.
+ */
+export function ballisticVelocity(
+  from: { x: number; y: number; z: number },
+  to: { x: number; y: number; z: number },
+  speed: number,
+  g: number = PROJECTILE_GRAVITY,
+): { x: number; y: number; z: number } | null {
+  const dx = to.x - from.x;
+  const dz = to.z - from.z;
+  const dy = to.y - from.y;
+  const R = Math.hypot(dx, dz);
+  const s2 = speed * speed;
+  if (R < 1e-4) {
+    // degenerate: fire straight up-ish toward the point
+    return { x: 0, y: speed, z: 0 };
+  }
+  const disc = s2 * s2 - g * (g * R * R + 2 * dy * s2);
+  if (disc < 0) return null; // out of range
+  const tan = (s2 - Math.sqrt(disc)) / (g * R); // low-arc root
+  const cos = 1 / Math.sqrt(1 + tan * tan);
+  const sin = tan * cos;
+  return {
+    x: (dx / R) * speed * cos,
+    y: speed * sin,
+    z: (dz / R) * speed * cos,
+  };
+}
+
 // ---- C-18: SHADOW BUDGET ----
 export const SHADOW_BUDGET = {
   high:   { size: 2048, radiusM: 60, maxRadiusM: 340, minRadiusM: 45, freezeAwakeThreshold: 8, minCasterMassKg: 100, bias: -0.0004, normalBias: 0.45, nMips: 3, dustMaxPx: 56, dustMinPx: 1.5 },

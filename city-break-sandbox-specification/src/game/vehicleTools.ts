@@ -9,6 +9,7 @@ import { fx } from './fx';
 import { audio } from './audio';
 import { boom, blast, damagePiece, dynamicInRadius } from './destruct';
 import { queryStanding, release } from './pieces';
+import { PROJECTILE_GRAVITY, ballisticVelocity } from './v6';
 import { addStat, unlock } from './stats';
 import { persist } from './store';
 import { ui } from './store';
@@ -161,7 +162,19 @@ export const pvt: any = {
     const m = pvt.mult('tank');
     if ((I.left || I.keys.has('Space')) && pvt.cd <= 0) {
       pvt.cd = 1.4;
-      pvt.shell(_a, dirTo, 150, 'tank', 8 * m, 120 * m, 'tank', 0, v.collider, { owner: v, pushDir: _f });
+      // Physics audit (Appendix F): true Earth gravity + ballistic aim solve — the shell
+      // arcs under g = 9.81 and lands ON the aim point (low-arc gunnery solution).
+      // Sub-surface aims (water/seabed/craters below the y=0.2 impact fuse) solve to the
+      // fuse plane above them, so the splash lands at the right horizontal position.
+      const aimPt = { x: aim.x, y: Math.max(aim.y, 0.25), z: aim.z };
+      const bvel = ballisticVelocity(_a, aimPt, 150);
+      const fwdOk = bvel && (bvel.x * _f.x + bvel.z * _f.z) > 0.25 * 150;
+      if (bvel && fwdOk) {
+        pvt.shell(_a, dirTo, 150, 'tank', 8 * m, 120 * m, 'tank', PROJECTILE_GRAVITY, v.collider, { owner: v, pushDir: _f, vel: new THREE.Vector3(bvel.x, bvel.y, bvel.z) });
+      } else {
+        // out of range or backwards-slewing clamp: fire along the clamped line under gravity
+        pvt.shell(_a, dirTo, 150, 'tank', 8 * m, 120 * m, 'tank', PROJECTILE_GRAVITY, v.collider, { owner: v, pushDir: _f });
+      }
       audio.gun('big'); fx.shakeRecoil ? fx.shakeRecoil(0.14) : fx.shake(0.12);
       fx.fire(_a.x, _a.y, _a.z, 6, 2, 4, 0.4); fx.smoke(_a.x, _a.y, _a.z, 4, 2.5, 2, 2, 0.4);
     }
@@ -252,6 +265,7 @@ export const pvt: any = {
     }
     if ((I.right || pvt.K(I, 'KeyB')) && pvt.cd <= 0) {
       pvt.cd = 0.75;
+      // Guided missile: thrust-compensated flight (the ONLY intentional zero-gravity projectile)
       pvt.shell(_b, _a, 95, 'missile', 9 * m, 100 * m, 'heli', 0, v.collider, { owner: v, pushDir: _f, armTime: 0.025, minArmDistance: 2.5 });
       audio.whoosh(0.9, 800, 0.25);
       if (fx.shakeRecoil) fx.shakeRecoil(0.06);
@@ -295,7 +309,8 @@ export const pvt: any = {
       ensureMuzzleClear(_a, v, down, 1.1);
       const bombVel = _f.clone().multiplyScalar(v.spd).addScaledVector(down, 7.5);
       if (bombVel.y > -4) bombVel.y = Math.min(bombVel.y, -4) - 2.5;
-      pvt.shell(_a, _f, v.spd, 'bomb', 20 * m, 160 * m, 'plane', 24, v.collider, {
+      // Physics audit (Appendix F): bombs fall under true Earth gravity, not 2.45x g
+      pvt.shell(_a, _f, v.spd, 'bomb', 20 * m, 160 * m, 'plane', PROJECTILE_GRAVITY, v.collider, {
         owner: v, vel: bombVel, pushDir: down, armTime: 0.12, minArmDistance: 3.0, life: 12,
       });
       audio.whoosh(1.4, 400, 0.25);
