@@ -15,8 +15,8 @@
 import * as THREE from 'three';
 import { ROLE } from './structure';
 
-export const V6_VERSION = '6.5';
-export const V6_CODENAME = 'THE SHADER ATLAS';
+export const V6_VERSION = '6.6';
+export const V6_CODENAME = 'THE PHYSICS FIX PASS';
 
 // ---- C-20: SINGLE CANONICAL TIME SOURCE ----
 // RULE: Do NOT instantiate a second clock (`new THREE.Clock()` or independent Date.now accumulators)
