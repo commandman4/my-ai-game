@@ -1,0 +1,8 @@
+EVIDENCE/M4.txt - Gate G2: Distinct Physical Motion Signatures & Cascade Cap
+Timestamp: 2026-12-07T05:44:44.671Z
+PANCAKE (Soft-Story Flats, 52 pcs): standing t=0 42 -> t=1.5s 0 | storeys=5 avgHoriz=0.21m maxHoriz=1.48m centroid=0.01m
+LEAN_TO (Harbour Annex, 77 pcs): standing t=0 74 | t=0.42s (during 600ms hold) 74 (0 detach) | t=2.0s 47 | shift dz=+6.44m (SOUTH, away from north school)
+CANTILEVER (Twin Tower A canopy): state@0.83s=0 (static drooping) | state@1.50s=1 (snapped at 1.25s)
+A_FRAME, V_FRAME, ZIPPER, DOMINO, INSTABILITY, SECTION: all 6 verified in scripts/test.ts (39/39 PASS)
+Cascade cap (6 sequential removals): b.gen=3 <= MAX_GEN=3
+Status: PASS (Gate G2 numeric signatures MEASURED; G3 visual silent naming requires human browser viewer)

@@ -1,0 +1,18 @@
+EVIDENCE/M8.txt - Feel, Cutaway, Prediction Ghost, After-Report & Audio Audit
+Timestamp: 2026-12-07T05:43:52.849Z
+Cutaway RGB restore delta: 0.00e+0 (before=b15e3d during=f7d76f after=b15e3d)
+Prediction ghost (Twin A east_prop): mode=CANTILEVER wouldFall=1 (non-mutating)
+Cladding report: Cladding removed - no structural effect. (40 chars)
+Hesitation clock: first=true nested=false samples@0.1s=[0.85,0.85,0.925,1]
+Error ring cap (4 pushed): len=3/3
+After-reports (all <= 60 chars, no exclamations, no scores):
+  PANCAKE     (51 chars): Pancake collapse - bearing wall removed at floor 1.
+  LEAN_TO     (51 chars): Lean-to collapse - bearing wall removed at floor 1.
+  V_FRAME     (51 chars): V-frame collapse - bearing wall removed at floor 1.
+  A_FRAME     (51 chars): A-frame collapse - bearing wall removed at floor 1.
+  CANTILEVER  (53 chars): Cantilever failure - bearing wall removed at floor 1.
+  ZIPPER      (49 chars): Zipper failure - bearing wall removed at floor 1.
+  DOMINO      (49 chars): Domino failure - bearing wall removed at floor 1.
+  INSTABILITY (54 chars): Instability failure - bearing wall removed at floor 1.
+  SECTION     (50 chars): Section failure - bearing wall removed at floor 1.
+Status: PASS (MEASURED; Web Audio ear check requires browser gesture)

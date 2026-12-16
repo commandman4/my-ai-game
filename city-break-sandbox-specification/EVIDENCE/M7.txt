@@ -1,0 +1,8 @@
+EVIDENCE/M7.txt - Demolition Brief Contracts (1, 2, 3 + THE MATCH)
+Timestamp: 2026-12-07T05:43:52.849Z
+1 THE TWO CHARGES (2 charges): status=won storeys=5 centroid=0.02m (limit <=6m)
+1 THE TWO CHARGES (3 charges negative): status=running (correctly blocked)
+2 THE DIRECTION: status=won fallen=30/77 dz=6.44m schoolZ=-20.0m schoolHits=0
+3 THE PANCAKE: status=won mode=PANCAKE storeys=5 avgHoriz=0.23m (<=5m) maxHoriz=1.37m (<=8m)
+10 THE MATCH: status=won modeA=LEAN_TO modeB=A_FRAME tools=1 (hammer)
+Status: PASS (numeric validators MEASURED; human brief-read test Gate G4 requires fresh browser tester)

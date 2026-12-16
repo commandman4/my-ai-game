@@ -1,0 +1,10 @@
+EVIDENCE/C2.txt - M3 Classifier Audit & Twin-Tower Thesis Proof
+Timestamp: 2026-12-07T05:44:44.671Z
+Forbidden terms grep inside classifyFailure(): [] (0 matches)
+Same tool (hammer) on identical 74-piece cored Twin Towers:
+  1. South perimeter columns removed -> LEAN_TO | report: Lean-to collapse - column removed at floor 0.
+  2. All perimeter columns removed (core holds) -> A_FRAME | report: A-frame collapse - column removed at floor 0.
+  3. All ground supports removed (core + perimeter + prop) -> PANCAKE | report: Pancake collapse - frame removed at floor 0.
+  4. East canopy prop removed -> CANTILEVER | report: Cantilever failure - frame removed at floor 0.
+Distinct live modes from single building archetype & single tool: 4 (LEAN_TO, A_FRAME, PANCAKE, CANTILEVER)
+Status: PASS (MEASURED)

@@ -1,0 +1,10 @@
+2026-12-07T05:15:03Z  P1 OVERRIDE human selected integrate_into_v3; deleted temporary city-break-v5/ per P6 (single canonical deliverable)
+2026-12-07T05:15:03Z  M0 START    initialized SPEC.md, SESSION_LOG.md, BUDGET.md, CUTS.md, EVIDENCE/ in city-break-sandbox-specification/
+2026-12-07T05:21:10Z  M1-M3 CODE  created src/game/structure.ts (5 roles, root groups, AABB contact graph, upward BFS root-identity fill, ordered 9-mode weapon-free classifier, thermal curves, prediction ghost, hesitation clock, error ring)
+2026-12-07T05:24:40Z  M1-M8 WIRE  wired pieces.ts (cutaway, ghost, moved=true, MAX_AWAKE=1200 sleep-oldest, reset parity), audio.ts (mass voice, creak -3 dB duck, quietAfter, spallPop, anti-click laws), destruct.ts (9 motion rules, 100 ms raw-dt thermal clock, 24-emitter cap, extinguish), buildings.ts + city.ts (Proving Yard w/ 0 overlaps), config.ts (-9.81 m/s^2 + 4 tools), weapons.ts, challenges.ts (4 contracts + 12 challenges), game.ts, store.ts, Hud.tsx, Screens.tsx
+2026-12-07T05:31:00Z  BUGFIX      fixed 6 real bugs surfaced by 39-test suite: cladding excluded from L/R roots; up[] requires >0.04 m bearing overlap; isOnOneSide requires >=1.2 m mean offset; cantilever requires heightSpan<=4.5 m; domino checks building aspect ratio >=2.6; measureDebrisSpread uses rest footprint travel
+2026-12-07T05:38:05Z  TEST PASS   npm test 39/39 PASS (9.86 s)
+2026-12-07T05:42:58Z  SOAK PASS   typecheck 0 err | vite build 5,400.78 kB (1,953.96 kB gz, 70 mod) | sim PASS | sim:all PASS (quake peak awake 1146<=1200) | sim:resets 100/100 PASS (heap 96.6 MB, 0 leaks)
+2026-12-07T05:43:52Z  EVIDENCE    captured M0, C1, C2, M4, M6, M7, M8 transcripts; caught 3 capture-order print bugs in C2/M4/M6 on readback
+2026-12-07T05:44:44Z  EVIDENCE    regenerated C2, M4, M6 cleanly; dual audit 0/0 offenders; 0 external URLs in dist/index.html
+2026-12-07T05:46:00Z  M9 DOCS     wrote BUDGET.md (3 rows), STRUCTURE_NOTES.md, MODES.md, FIRE.md, CONTRACTS.md, HONESTY.md, SESSION_REPORT.md (Section 5 first), STATE.md

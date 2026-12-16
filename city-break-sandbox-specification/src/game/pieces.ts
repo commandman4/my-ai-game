@@ -1,25 +1,85 @@
 // @ts-nocheck
-// Pieces: the single instanced "building material" system. Standing pieces are static colliders (no body);
-// bodies are created lazily when a piece first has to move. Settled debris sleeps and is culled at the budget.
+// Pieces: instanced building material system w/ world-space triplanar PBR,
+// 2-tier LOD0/LOD1 hysteresis streaming, lazy dynamic bodies, and 3-deep snapshot rewind.
 import * as THREE from 'three';
-import { G, phys, rnd, _v1, _q1, _m1, _s1, _c1, clamp } from './core';
-import { MATERIALS, WORLD } from './config';
+import { G, phys, genRng, _v1, _q1, _m1, _s1, _c1, clamp } from './core';
+import { CG_WORLD, CG_DEBRIS } from './groups';
+import { MATERIALS, WORLD, SCALE_TABLE } from './config';
+import { getTexturePack, MAT_LAYER, TILE_METRES } from './textures';
 import { fx } from './fx';
 import { addDamage } from './stats';
 import { audio } from './audio';
+import {
+  STRUCT_CFG, ROLE_RGB, UNSUPPORTED_RGB, GHOST_RGB,
+  tagBuildingRoles, buildContactGraph, floodFillBuilding, computeDiegeticRGB,
+} from './structure';
+import {
+  CLOCK, SOLVER_V6, computePieceMass, structureBuffer, heatField, disposalLedger,
+} from './v6';
 
 export const W: any = {
   pieces: [], buildings: [], dynOrder: [], compounds: [], grid: new Map(),
-  boxMesh: null, cylMesh: null, dirtyM: false, dirtyC: false, puff: 0, awake: 0, dynCount: 0, frame: 0,
+  boxMesh: null, cylMesh: null, lodMesh: null,
+  boxStructAttr: null, cylStructAttr: null,
+  boxHeatAttr: null, cylHeatAttr: null,
+  dirtyM: false, dirtyC: false, dirtyLod: false, dirtyStruct: false,
+  puff: 0, awake: 0, dynCount: 0, activeStatic: 0, promotedCount: 0, frame: 0,
   stamp: 1, onFast: null, onBreak: null, resetting: false,
+  streamCursor: 0, streamOps: 0, streamPromotes: 0, streamDemotes: 0,
+  uniforms: {
+    uRain: { value: 0 },
+    uTileScale: { value: 1 / TILE_METRES },
+    uDebugView: { value: 0 },
+    uTime: { value: 0 },
+    uHeatTex: { value: heatField.texture },
+    uHeatBounds: { value: heatField.bounds },
+  },
+  snapshots: [] as any[],
+  maxSnapshots: 3,
+  texPack: null as any,
+  cutaway: false,
+  ghostSet: new Set<any>(),
+  lastReport: '',
+  lastReportAt: -99,
+  lastCollapseAt: -99,
 };
+
+// Single authorized writer sync from solver state -> StructureBuffer + GPU InstancedBufferAttributes (Gate Q5)
+export function syncStructureBuffer(force = false) {
+  if (!force && !W.dirtyStruct) return;
+  structureBuffer.packFromSolver(
+    W.pieces,
+    W.boxStructAttr,
+    W.cylStructAttr,
+    W.boxHeatAttr,
+    W.cylHeatAttr,
+    W.ghostSet,
+  );
+  W.dirtyStruct = false;
+}
 
 export function addBuilding(o: any) {
   const b = {
     id: W.buildings.length, name: o.name || 'Building', district: o.district, kind: o.kind || 'building',
     L: o.L ?? 2, rigid: !!o.rigid, value: o.value || 0, landmark: !!o.landmark, pieces: [], standing: 0,
     destroyed: false, cx: o.cx || 0, cz: o.cz || 0, top: 0, srcs: new Set(), sliced: -99, lastX: 0, lastZ: 0,
-    timers: 0, tip: o.tip ?? 1, dirty: false, fallen: 0, passFrac: 0, roadId: -1, ...o.extra,
+    timers: 0, tip: o.tip ?? 1, dirty: false, fallen: 0, passFrac: 0, roadId: -1,
+    lod: 1, // 0 = full destructible pieces + colliders, 1 = lightweight proxy box
+    lodIdx: -1,
+    minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity, minZ: Infinity, maxZ: -Infinity,
+    avgR: 0.6, avgG: 0.6, avgB: 0.6,
+    alwaysLod0: !!(o.landmark || o.kind === 'bridge' || o.alwaysLod0),
+    bridgeId: o.bridgeId ?? -1,
+    gen: 0,
+    lastMode: 'NONE',
+    lastReport: '',
+    avgDegree: 0,
+    graphEdges: 0,
+    lastFillU: 0,
+    lastFillR: [] as number[],
+    rootLabels: {} as Record<number, string>,
+    lastGraphRebuild: -99,
+    ...(o.extra || {}),
   };
   W.buildings.push(b);
   return b;
@@ -29,18 +89,32 @@ export function addPiece(b: any, shape: number, cx, cy, cz, hx, hy, hz, matKey: 
   const mat = MATERIALS[matKey];
   const vol = shape === 0 ? 8 * hx * hy * hz : Math.PI * hx * hx * 2 * hy;
   const col = new THREE.Color(color || mat.color);
-  const j = 0.9 + rnd() * 0.2; col.multiplyScalar(j);
+  const j = 0.92 + genRng() * 0.16; col.multiplyScalar(j);
+  const indestructible = !!(b.landmark || o.indestructible);
   const p: any = {
-    id: W.pieces.length, li: b.pieces.length, b, floor: o.floor || 0, shape, cx, cy, cz, hx, hy, hz, mat: matKey, state: 0, dmg: 0,
-    tough: b.landmark ? Infinity : (o.tough ?? mat.tough) * clamp(Math.cbrt(vol) / 2, 0.6, 2.2),
+    id: W.pieces.length, li: b.pieces.length, b, floor: o.floor || 0, shape, cx, cy, cz, hx, hy, hz, mat: matKey,
+    matLayer: MAT_LAYER[matKey] ?? 0,
+    state: 0, demoted: false, dmg: 0, indestructible,
+    tough: indestructible ? Infinity : (o.tough ?? mat.tough) * clamp(Math.cbrt(vol) / 2, 0.6, 2.2),
     mass: mat.density * vol, value: 0, body: null, collider: null, comp: null, lx: 0, ly: 0, lz: 0,
     r: col.r, g: col.g, bl: col.b, style: o.style || 0, kind: o.kind || '', electronic: !!o.electronic,
     flam: o.flam ?? (matKey === 'wood' || matKey === 'leaf' ? 1 : matKey === 'brick' ? 0.25 : 0),
-    up: [], side: [], root: cy - hy < 0.3, inst: 0, mesh: null, counted: false, t0: 0, prevSp: 0, hitCd: 0, synced: true,
+    up: [], side: [], nb: [], needs: o.needs || null,
+    root: o.root !== undefined ? !!o.root : (cy - hy < 0.3 && cy - hy > -0.35),
+    role: o.role, cladding: !!o.cladding, rootTag: o.rootTag || '',
+    isCantilever: !!o.isCantilever, isBrace: !!o.isBrace, isRowFacade: !!o.isRowFacade,
+    cleanCut: false,
+    cond: 1.0, temp: 20.0, spall: 0, timberMass: 1.0, moved: false,
+    roots: [] as number[], rootGroup: 0, hops: 0x7fffffff, prevHops: 0x7fffffff,
+    prevRootsKey: '', supported: false, loadAbove: 0,
+    inst: 0, mesh: null, counted: false, t0: 0, prevSp: 0, hitCd: 0, synced: true,
     conductive: !!o.conductive || matKey === 'steel', lit: !!o.lit,
   };
   b.pieces.push(p); W.pieces.push(p);
   b.top = Math.max(b.top, cy + hy);
+  b.minX = Math.min(b.minX, cx - hx); b.maxX = Math.max(b.maxX, cx + hx);
+  b.minY = Math.min(b.minY, cy - hy); b.maxY = Math.max(b.maxY, cy + hy);
+  b.minZ = Math.min(b.minZ, cz - hz); b.maxZ = Math.max(b.maxZ, cz + hz);
   return p;
 }
 
@@ -51,19 +125,28 @@ function buildAdjacency(b: any) {
     const a = P[i];
     for (let j = i + 1; j < P.length; j++) {
       const c = P[j];
-      if (Math.abs(a.cx - c.cx) > a.hx + c.hx + EPS || Math.abs(a.cz - c.cz) > a.hz + c.hz + EPS || Math.abs(a.cy - c.cy) > a.hy + c.hy + EPS) continue;
-      if (c.cy - c.hy >= a.cy + a.hy - EPS) a.up.push(j);
-      else if (a.cy - a.hy >= c.cy + c.hy - EPS) c.up.push(i);
-      else { a.side.push(j); c.side.push(i); }
+      const ovX = (a.hx + c.hx) - Math.abs(a.cx - c.cx);
+      const ovZ = (a.hz + c.hz) - Math.abs(a.cz - c.cz);
+      const ovY = (a.hy + c.hy) - Math.abs(a.cy - c.cy);
+      if (ovX < -EPS || ovZ < -EPS || ovY < -EPS) continue;
+      const horizBearing = ovX > 0.04 && ovZ > 0.04;
+      if (c.cy - c.hy >= a.cy + a.hy - EPS) {
+        if (horizBearing) a.up.push(j);
+      } else if (a.cy - a.hy >= c.cy + c.hy - EPS) {
+        if (horizBearing) c.up.push(i);
+      } else {
+        a.side.push(j); c.side.push(i);
+      }
     }
   }
 }
 
-const cellKey = (ix: number, iz: number) => (ix + 200) * 512 + (iz + 200);
+const GRID_LIM = 220;
+const cellKey = (ix: number, iz: number) => (ix + 256) * 1024 + (iz + 256);
 function gridInsert(p: any) {
   const C = WORLD.cell;
-  const x0 = Math.floor((p.cx - p.hx) / C), x1 = Math.floor((p.cx + p.hx) / C);
-  const z0 = Math.floor((p.cz - p.hz) / C), z1 = Math.floor((p.cz + p.hz) / C);
+  const x0 = Math.max(-GRID_LIM, Math.floor((p.cx - p.hx) / C)), x1 = Math.min(GRID_LIM, Math.floor((p.cx + p.hx) / C));
+  const z0 = Math.max(-GRID_LIM, Math.floor((p.cz - p.hz) / C)), z1 = Math.min(GRID_LIM, Math.floor((p.cz + p.hz) / C));
   for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) {
     const k = cellKey(x, z);
     let a = W.grid.get(k); if (!a) { a = []; W.grid.set(k, a); }
@@ -71,11 +154,16 @@ function gridInsert(p: any) {
   }
 }
 
-// query standing pieces within r of a point (distance to AABB). cb(piece, distance)
+// Query standing pieces within r of a point (distance to AABB). Auto-promotes LOD1 buildings if touched.
 export function queryStanding(x: number, y: number, z: number, r: number, cb: (p: any, d: number) => void) {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || r < 0) return;
   const C = WORLD.cell, st = ++W.stamp;
-  const x0 = Math.floor((x - r) / C), x1 = Math.floor((x + r) / C), z0 = Math.floor((z - r) / C), z1 = Math.floor((z + r) / C);
-  for (let ix = x0; ix <= x1; ix++) for (let iz = z0; iz <= z1; iz++) {
+  const x0 = Math.floor((x - r) / C), x1 = Math.floor((x + r) / C);
+  const z0 = Math.floor((z - r) / C), z1 = Math.floor((z + r) / C);
+  if (x1 < -GRID_LIM || x0 > GRID_LIM || z1 < -GRID_LIM || z0 > GRID_LIM) return;
+  const cx0 = Math.max(-GRID_LIM, x0), cx1 = Math.min(GRID_LIM, x1);
+  const cz0 = Math.max(-GRID_LIM, z0), cz1 = Math.min(GRID_LIM, z1);
+  for (let ix = cx0; ix <= cx1; ix++) for (let iz = cz0; iz <= cz1; iz++) {
     const a = W.grid.get(cellKey(ix, iz)); if (!a) continue;
     for (let i = 0; i < a.length; i++) {
       const p = a[i];
@@ -83,100 +171,681 @@ export function queryStanding(x: number, y: number, z: number, r: number, cb: (p
       p.stamp = st;
       const dx = Math.max(Math.abs(x - p.cx) - p.hx, 0), dy = Math.max(Math.abs(y - p.cy) - p.hy, 0), dz = Math.max(Math.abs(z - p.cz) - p.hz, 0);
       const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-      if (d <= r) cb(p, d);
+      if (d <= r) {
+        if (p.b.lod === 1) promoteBuilding(p.b);
+        cb(p, d);
+      }
     }
   }
 }
 
-const shaderPatch = (shader: any) => {
-  shader.vertexShader = shader.vertexShader
-    .replace('#include <common>', `#include <common>
-attribute float aStyle; varying vec3 vP; varying vec3 vS; varying float vSt; varying vec3 vNn;`)
-    .replace('#include <begin_vertex>', `#include <begin_vertex>
+// v6.0 World-space 2-axis dominance-blend triplanar PBR shader (C-21: <= 6 fetches/frag, cap 8)
+// Includes: R1 structure buffer attributes, 1-oct analytic Worley craze cracks (Part III 3.2),
+// C-17 4-stage blackbody emissive fire ramp (0.7 Hz stage-4 pulse, non-fire <= 0.2),
+// M2 contact hardening AO, material surface character, R2 heat-field warmth, & F3-F8 debug views.
+function makeShaderPatch(pack: any) {
+  return (shader: any) => {
+    shader.uniforms.uAlbedoArr  = { value: pack.albedoArray };
+    shader.uniforms.uNormalArr  = { value: pack.normalArray };
+    shader.uniforms.uRoughArr   = { value: pack.roughArray };
+    shader.uniforms.uTileScale  = W.uniforms.uTileScale;
+    shader.uniforms.uRain       = W.uniforms.uRain;
+    shader.uniforms.uDebugView  = W.uniforms.uDebugView;
+    shader.uniforms.uTime       = W.uniforms.uTime;
+    shader.uniforms.uHeatTex    = W.uniforms.uHeatTex;
+    shader.uniforms.uHeatBounds = W.uniforms.uHeatBounds;
+
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>
+attribute float aStyle;
+attribute float aMat;
+attribute vec3 aRestPos;
+attribute vec4 aStruct;
+attribute vec4 aHeatVar;
+varying vec3 vP;
+varying vec3 vS;
+varying vec3 vTriPos;
+varying vec3 vTriNorm;
+varying vec3 vMeta;
+varying vec3 vWorldPos;
+varying vec3 vRx;
+varying vec3 vRy;
+varying vec4 vStruct;
+varying vec4 vHeatVar;`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
 vP = position + 0.5;
-vS = vec3(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz), length(instanceMatrix[2].xyz));
-vSt = aStyle; vNn = normal;`);
-  shader.fragmentShader = shader.fragmentShader
-    .replace('#include <common>', `#include <common>
-varying vec3 vP; varying vec3 vS; varying float vSt; varying vec3 vNn;`)
-    .replace('#include <color_fragment>', `#include <color_fragment>
+#ifdef USE_INSTANCING
+  vec3 c0 = instanceMatrix[0].xyz;
+  vec3 c1 = instanceMatrix[1].xyz;
+  vec3 c2 = instanceMatrix[2].xyz;
+  vS = vec3(length(c0), length(c1), length(c2));
+  vRx = vS.x > 1e-4 ? c0 / vS.x : vec3(1.0, 0.0, 0.0);
+  vRy = vS.y > 1e-4 ? c1 / vS.y : vec3(0.0, 1.0, 0.0);
+  vec4 cbWp = modelMatrix * instanceMatrix * vec4(transformed, 1.0);
+#else
+  vS = vec3(1.0);
+  vRx = vec3(1.0, 0.0, 0.0);
+  vRy = vec3(0.0, 1.0, 0.0);
+  vec4 cbWp = modelMatrix * vec4(transformed, 1.0);
+#endif
+vTriPos = position * vS + aRestPos;
+vTriNorm = normal;
+vMeta = vec3(aStyle, aMat, cbWp.y);
+vWorldPos = cbWp.xyz;
+vStruct = aStruct;
+vHeatVar = aHeatVar;`);
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+uniform sampler2DArray uAlbedoArr;
+uniform sampler2DArray uNormalArr;
+uniform sampler2DArray uRoughArr;
+uniform sampler2D uHeatTex;
+uniform vec4 uHeatBounds;
+uniform float uTileScale;
+uniform float uRain;
+uniform float uDebugView;
+uniform float uTime;
+varying vec3 vP;
+varying vec3 vS;
+varying vec3 vTriPos;
+varying vec3 vTriNorm;
+varying vec3 vMeta;
+varying vec3 vWorldPos;
+varying vec3 vRx;
+varying vec3 vRy;
+varying vec4 vStruct;
+varying vec4 vHeatVar;
+
+// Analytic 1-octave cellular Worley distance (0 texture fetches!) for craze cracks (Part III 3.2)
+vec2 cbHash2(vec2 p) {
+  p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+  return fract(sin(p) * 43758.5453);
+}
+float cbWorleyEdge(vec2 uv) {
+  vec2 n = floor(uv);
+  vec2 f = fract(uv);
+  float d1 = 8.0;
+  float d2 = 8.0;
+  for (int j = -1; j <= 1; j++) {
+    for (int i = -1; i <= 1; i++) {
+      vec2 g = vec2(float(i), float(j));
+      vec2 o = cbHash2(n + g);
+      vec2 r = g + o - f;
+      float d = dot(r, r);
+      if (d < d1) { d2 = d1; d1 = d; }
+      else if (d < d2) { d2 = d; }
+    }
+  }
+  return sqrt(d2) - sqrt(d1);
+}
+
+// C-17: Exact 4-stage blackbody emissive fire ramp (Part III 3.3)
+// #3a0d05 -> #6b1003 -> #94200a -> #c33a06 -> #f25c0c -> #ff8b1f -> #ffd08a
+vec3 cbBlackbody(float tempC, float tSec) {
+  if (tempC < 300.0) return vec3(0.0);
+  vec3 c = vec3(0.0);
+  float em = 0.0;
+  if (tempC < 500.0) {
+    float k = smoothstep(300.0, 500.0, tempC);
+    c = mix(vec3(0.227, 0.051, 0.020), vec3(0.420, 0.063, 0.012), k);
+    em = mix(0.04, 0.35, k);
+  } else if (tempC < 700.0) {
+    float k = (tempC - 500.0) / 200.0;
+    vec3 mid = mix(vec3(0.420, 0.063, 0.012), vec3(0.580, 0.125, 0.039), min(1.0, k * 2.0));
+    c = mix(mid, vec3(0.765, 0.227, 0.024), max(0.0, k * 2.0 - 1.0));
+    em = mix(0.35, 1.15, k);
+  } else if (tempC < 900.0) {
+    float k = (tempC - 700.0) / 200.0;
+    vec3 mid = mix(vec3(0.765, 0.227, 0.024), vec3(0.949, 0.361, 0.047), min(1.0, k * 2.0));
+    c = mix(mid, vec3(1.000, 0.545, 0.122), max(0.0, k * 2.0 - 1.0));
+    em = mix(1.15, 2.25, k);
+  } else {
+    float k = clamp((tempC - 900.0) / 200.0, 0.0, 1.0);
+    c = mix(vec3(1.000, 0.545, 0.122), vec3(1.000, 0.816, 0.541), k);
+    em = mix(2.25, 3.10, k);
+  }
+  // 0.7 Hz thermal pulsation in stage 4 (>= 820 C)
+  float pulse = tempC >= 820.0 ? (1.0 + 0.12 * sin(tSec * 4.3982297)) : 1.0;
+  return c * em * pulse;
+}
+
+vec3 cbRoleColor(float rChan) {
+  int r = int(floor(rChan * 5.0 + 0.5));
+  if (r == 0) return vec3(0.92, 0.24, 0.18); // COLUMN
+  if (r == 1) return vec3(0.93, 0.68, 0.16); // BEARING_WALL
+  if (r == 2) return vec3(0.36, 0.58, 0.79); // SLAB
+  if (r == 3) return vec3(0.88, 0.97, 0.98); // CORE
+  return vec3(0.66, 0.46, 0.92);             // FRAME
+}
+
+vec3 cbRainbow(float t) {
+  vec3 c = clamp(abs(mod(t * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+  return mix(vec3(0.10, 0.18, 0.48), c, 0.85);
+}`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+float cbWin = 0.0;
+float cbRough = 0.88;
+vec3 cbTriN = vec3(0.0);
+float cbFetches = 0.0;
+float cbCrack = 0.0;
+vec3 cbEmissiveFire = vec3(0.0);
+float cbLayer = floor(vMeta.y + 0.5);
 {
-  float win = 0.0;
-  float ax = abs(vNn.x), az = abs(vNn.z);
-  if (vSt > 0.5 && (ax > 0.5 || az > 0.5) && vS.y > 1.6) {
+  // C-21: TWO-AXIS DOMINANCE BLEND (drops weakest normal axis -> max 6 fetches/frag vs 9, cap 8!)
+  vec3 an = abs(vTriNorm);
+  vec3 tw = pow(max(an, vec3(0.0)), vec3(6.0));
+  if (an.x <= an.y && an.x <= an.z) tw.x = 0.0;
+  else if (an.y <= an.x && an.y <= an.z) tw.y = 0.0;
+  else tw.z = 0.0;
+  tw /= max(tw.x + tw.y + tw.z, 1e-4);
+
+  vec3 tp = vTriPos * uTileScale;
+  vec3 alb = vec3(0.0);
+  float rgh = 0.0;
+  vec3 nAccum = vec3(0.0);
+  if (tw.x > 0.04) {
+    vec2 uvx = tp.zy;
+    alb += texture(uAlbedoArr, vec3(uvx, cbLayer)).rgb * tw.x;
+    rgh += texture(uRoughArr,  vec3(uvx, cbLayer)).g * tw.x;
+    vec3 tn = texture(uNormalArr, vec3(uvx, cbLayer)).xyz * 2.0 - 1.0;
+    float sx = vTriNorm.x >= 0.0 ? 1.0 : -1.0;
+    nAccum += vec3(sx * tn.z, tn.y, tn.x) * tw.x;
+    cbFetches += 3.0;
+  }
+  if (tw.y > 0.04) {
+    vec2 uvy = tp.xz;
+    alb += texture(uAlbedoArr, vec3(uvy, cbLayer)).rgb * tw.y;
+    rgh += texture(uRoughArr,  vec3(uvy, cbLayer)).g * tw.y;
+    vec3 tn = texture(uNormalArr, vec3(uvy, cbLayer)).xyz * 2.0 - 1.0;
+    float sy = vTriNorm.y >= 0.0 ? 1.0 : -1.0;
+    nAccum += vec3(tn.x, sy * tn.z, tn.y) * tw.y;
+    cbFetches += 3.0;
+  }
+  if (tw.z > 0.04) {
+    vec2 uvz = tp.xy;
+    alb += texture(uAlbedoArr, vec3(uvz, cbLayer)).rgb * tw.z;
+    rgh += texture(uRoughArr,  vec3(uvz, cbLayer)).g * tw.z;
+    vec3 tn = texture(uNormalArr, vec3(uvz, cbLayer)).xyz * 2.0 - 1.0;
+    float sz = vTriNorm.z >= 0.0 ? 1.0 : -1.0;
+    nAccum += vec3(tn.x, tn.y, sz * tn.z) * tw.z;
+    cbFetches += 3.0;
+  }
+  cbRough = rgh;
+  cbTriN = length(nAccum) > 1e-4 ? normalize(nAccum) : normalize(vTriNorm);
+  diffuseColor.rgb *= mix(vec3(1.0), alb * 1.10, 0.85);
+
+  // Material character: concrete strictly matte (Part III 3.7), steel subtle rolled streak, brick course variation
+  if (cbLayer < 0.5) {
+    cbRough = max(cbRough, 0.88);
+  } else if (cbLayer > 0.5 && cbLayer < 1.5) {
+    // Brick micro-variation along vertical courses
+    float course = floor(vTriPos.y * 5.0);
+    float cvar = 0.94 + 0.12 * fract(sin(course * 91.7) * 4375.5);
+    diffuseColor.rgb *= cvar;
+  } else if (cbLayer > 1.5 && cbLayer < 2.5) {
+    // Steel subtle directional rolling streak (anisotropic feel)
+    float streak = 0.92 + 0.12 * sin(vTriPos.y * 28.0 + vTriPos.x * 6.0);
+    cbRough = clamp(cbRough * streak * 0.72, 0.24, 0.58);
+  }
+
+  // Facade window glazing cutout
+  float st = vMeta.x;
+  float fv = vP.y;
+  float ax = abs(vTriNorm.x), az = abs(vTriNorm.z);
+  if (st > 0.5 && (ax > 0.5 || az > 0.5) && vS.y > 1.6) {
     float u = ax > 0.5 ? vP.z : vP.x;
     float su = ax > 0.5 ? vS.z : vS.x;
     float cols = max(1.0, floor(su / 1.7 + 0.5));
+    float rows = max(1.0, floor(vS.y / 3.2 + 0.5));
     float fu = fract(u * cols);
-    float lo = vSt > 1.5 ? 0.2 : 0.05;
+    fv = fract(vP.y * rows);
+    float lo = st > 1.5 ? 0.2 : 0.06;
     float mu = step(lo, fu) * step(fu, 1.0 - lo);
-    float mv = step(vSt > 1.5 ? 0.3 : 0.08, vP.y) * step(vP.y, vSt > 1.5 ? 0.78 : 0.94);
-    win = mu * mv;
+    float mv = step(st > 1.5 ? 0.3 : 0.09, fv) * step(fv, st > 1.5 ? 0.78 : 0.93);
+    cbWin = mu * mv;
   }
-  vec3 wc = vSt > 1.5 ? vec3(0.05, 0.07, 0.1) : vec3(0.24, 0.5, 0.66) * (0.7 + 0.5 * vP.y);
-  diffuseColor.rgb = mix(diffuseColor.rgb, wc, win * 0.88);
-}`);
-};
+  vec3 wc = st > 1.5 ? vec3(0.06, 0.09, 0.13) : vec3(0.24, 0.50, 0.68) * (0.72 + 0.48 * fv);
+  diffuseColor.rgb = mix(diffuseColor.rgb, wc, cbWin * 0.86);
 
-export function finalize() {
-  const boxes = W.pieces.filter((p: any) => p.shape === 0), cyls = W.pieces.filter((p: any) => p.shape === 1);
-  const mk = (geo: THREE.BufferGeometry, n: number, list: any[]) => {
-    const style = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(1, n)), 1);
+  // Part III 3.2: Condition-driven craze cracks (0 extra fetches — 1-octave Worley, width ~ (1 - cond)^2.5)
+  float weak = clamp(1.0 - vStruct.g, 0.0, 1.0);
+  if (weak > 0.02 || vStruct.a > 0.08) {
+    float severity = max(weak, vStruct.a * 0.65);
+    vec2 cuv = ax > 0.5 ? vTriPos.zy : (an.y > 0.5 ? vTriPos.xz : vTriPos.xy);
+    float edge = cbWorleyEdge(cuv * 1.15);
+    float wCrack = 0.008 + 0.11 * pow(severity, 2.2);
+    cbCrack = (1.0 - smoothstep(0.0, wCrack, edge)) * smoothstep(0.02, 0.22, severity);
+    diffuseColor.rgb *= mix(1.0, 0.18, cbCrack * (1.0 - cbWin * 0.5));
+    cbRough = mix(cbRough, 0.98, cbCrack);
+  }
+
+  // M2: Ground grime + joint contact hardening AO (from structure buffer neighbor/root degree) + soot
+  float grime = mix(0.76, 1.0, smoothstep(0.0, 6.0, vMeta.z));
+  float edgeProx = max(max(abs(vP.x - 0.5), abs(vP.y - 0.5)), abs(vP.z - 0.5));
+  float jointAO = 1.0 - smoothstep(0.36, 0.50, edgeProx) * (0.20 * vHeatVar.y);
+  float sootDark = mix(1.0, 0.38, clamp(vHeatVar.z, 0.0, 1.0));
+  float skyLift = mix(1.0, 1.06, smoothstep(20.0, 120.0, vMeta.z));
+  float wet = mix(1.0, 0.78, uRain * 0.7);
+  diffuseColor.rgb *= grime * jointAO * sootDark * skyLift * wet;
+
+  // C-17: 4-stage blackbody emissive glow on heated members + soft ambient heat bounce (1 fetch when in bounds -> max 7 <= 8)
+  cbEmissiveFire = cbBlackbody(vHeatVar.x, uTime);
+  if (uHeatBounds.z > 1.0) {
+    vec2 huv = (vWorldPos.xz - uHeatBounds.xy) / uHeatBounds.zw;
+    if (huv.x > 0.0 && huv.x < 1.0 && huv.y > 0.0 && huv.y < 1.0) {
+      vec4 hf = texture2D(uHeatTex, huv);
+      cbFetches += 1.0;
+      float hFade = clamp(1.0 - vWorldPos.y / 42.0, 0.0, 1.0);
+      // C-17 discipline: ambient warm bounce capped strictly <= 0.18 (< 0.2 non-fire ceiling!)
+      cbEmissiveFire += min(vec3(0.18), hf.rgb * hf.a * 0.22 * hFade);
+    }
+  }
+}`)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+roughnessFactor = clamp(mix(cbRough, 0.12, cbWin) * mix(1.0, 0.42, uRain), 0.08, 0.98);`)
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+totalEmissiveRadiance += cbEmissiveFire;`)
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+{
+  vec3 rz = cross(vRx, vRy);
+  vec3 wn = normalize(vRx * cbTriN.x + vRy * cbTriN.y + rz * cbTriN.z);
+  vec3 vn = normalize((viewMatrix * vec4(wn, 0.0)).xyz);
+  float nStr = (1.0 - cbWin * 0.85) * (0.65 + cbCrack * 0.25);
+  normal = normalize(mix(normal, vn, min(0.95, nStr)));
+}`)
+      .replace('#include <opaque_fragment>', `#include <opaque_fragment>
+// Part III 3.10: Six instant shader debug views (F3-F8) reading directly from single-writer aStruct
+if (uDebugView > 0.5) {
+  int dv = int(floor(uDebugView + 0.5));
+  if (dv == 1) {
+    // F3 STRUCTURE: role colours + 2 Hz flash on unsupported
+    vec3 rc = cbRoleColor(vStruct.r);
+    if (vHeatVar.w > 1.5) rc = vec3(1.0, 0.92, 0.22); // prediction ghost
+    else if (vHeatVar.w > 0.5 || vStruct.b > 0.995) {
+      float fl = 0.5 + 0.5 * sign(sin(uTime * 12.56637)); // 2 Hz flash
+      rc = mix(vec3(1.0, 0.15, 0.86), vec3(1.0), fl * 0.55);
+    }
+    gl_FragColor.rgb = rc;
+  } else if (dv == 2) {
+    // F4 CONDITION: G channel greyscale
+    gl_FragColor.rgb = vec3(vStruct.g);
+  } else if (dv == 3) {
+    // F5 ROOT DEPTH: B channel hop count rainbow (unsupported -> magenta)
+    gl_FragColor.rgb = vStruct.b > 0.995 ? vec3(1.0, 0.15, 0.86) : cbRainbow(clamp(vStruct.b * 12.0, 0.0, 1.0));
+  } else if (dv == 4) {
+    // F6 DAMAGE: A channel red
+    gl_FragColor.rgb = vec3(0.08 + 0.92 * vStruct.a, 0.05 * (1.0 - vStruct.a), 0.05 * (1.0 - vStruct.a));
+  } else if (dv == 5) {
+    // F7 ALBEDO FLAT: unlit diffuse albedo
+    gl_FragColor.rgb = diffuseColor.rgb;
+  } else if (dv == 6) {
+    // F8 FETCH COUNT: texture fetch heat map (green <= 4, amber <= 7, red > 8)
+    vec3 fc = cbFetches <= 4.5 ? vec3(0.15, 0.85, 0.28) : (cbFetches <= 8.0 ? vec3(0.95, 0.72, 0.12) : vec3(0.96, 0.14, 0.14));
+    gl_FragColor.rgb = fc;
+  }
+}`);
+  };
+}
+
+function writeLodMatrix(b: any, show: boolean) {
+  if (!W.lodMesh || b.lodIdx < 0) return;
+  if (!show || !Number.isFinite(b.minX)) {
+    _m1.makeScale(0, 0, 0);
+  } else {
+    const sx = Math.max(0.2, b.maxX - b.minX);
+    const sy = Math.max(0.2, b.maxY - b.minY);
+    const sz = Math.max(0.2, b.maxZ - b.minZ);
+    _v1.set((b.minX + b.maxX) * 0.5, (b.minY + b.maxY) * 0.5, (b.minZ + b.maxZ) * 0.5);
+    _q1.identity();
+    _s1.set(sx, sy, sz);
+    _m1.compose(_v1, _q1, _s1);
+  }
+  W.lodMesh.setMatrixAt(b.lodIdx, _m1);
+  W.dirtyLod = true;
+}
+
+export function promoteBuilding(b: any) {
+  if (b.lod === 0) return false;
+  b.lod = 0;
+  for (const p of b.pieces) {
+    if (p.state === 0) {
+      p.demoted = false;
+      if (!p.collider) makeStaticCollider(p);
+      writeStatic(p);
+    }
+  }
+  writeLodMatrix(b, false);
+  W.promotedCount++;
+  W.streamPromotes++;
+  W.dirtyM = W.dirtyC = true;
+  return true;
+}
+
+export function demoteBuilding(b: any, force = false) {
+  if (b.lod === 1 || b.alwaysLod0 || b.fallen > 0 || b.destroyed) return false;
+  if (!force && W.hasPendingActions && W.hasPendingActions(b)) return false;
+  for (const p of b.pieces) {
+    if (
+      p.state !== 0 ||
+      p.dmg > 0.01 ||
+      (p.cond ?? 1) < 0.99 ||
+      (p.temp ?? 20) > 20.5 ||
+      (p.spall ?? 0) > 0 ||
+      (p.timberMass ?? 1) < 0.99 ||
+      p.emp ||
+      p._offset
+    ) return false;
+  }
+  b.lod = 1;
+  for (const p of b.pieces) {
+    p.demoted = true;
+    if (p.collider) {
+      phys.colliderToPiece.delete(p.collider.handle);
+      phys.world.removeCollider(p.collider, false);
+      p.collider = null;
+      W.activeStatic--;
+    }
+    hidePiece(p);
+  }
+  writeLodMatrix(b, true);
+  W.promotedCount--;
+  W.streamDemotes++;
+  W.dirtyM = true;
+  return true;
+}
+
+/**
+ * Hysteresis building streamer (LOD0 <-> LOD1) around (fx, fz).
+ * Never regenerates geometry; strictly promotes/demotes pre-built building data.
+ */
+export function streamBuildings(
+  fx_: number,
+  fz_: number,
+  maxOps = WORLD.stream.maxOpsPerFrame,
+  promoteDist = WORLD.stream.promoteDist,
+  demoteDist = WORLD.stream.demoteDist,
+) {
+  const B = W.buildings;
+  const n = B.length;
+  if (n === 0) return 0;
+  const p2 = promoteDist * promoteDist;
+  const d2 = demoteDist * demoteDist;
+  let ops = 0;
+  const fullPass = !Number.isFinite(maxOps) || maxOps >= n;
+  const checkLimit = fullPass ? n : Math.min(n, Math.max(96, maxOps * 10));
+  let idx = fullPass ? 0 : (W.streamCursor % n);
+  for (let s = 0; s < checkLimit && ops < maxOps; s++) {
+    const b = B[idx];
+    idx = (idx + 1) % n;
+    if (b.pieces.length === 0) continue;
+    const dx = b.cx - fx_, dz = b.cz - fz_;
+    const dist2 = dx * dx + dz * dz;
+    if (b.lod === 1) {
+      if (b.alwaysLod0 || dist2 <= p2) {
+        if (promoteBuilding(b)) ops++;
+      }
+    } else if (!b.alwaysLod0 && b.fallen === 0 && !b.destroyed && dist2 >= d2) {
+      if (demoteBuilding(b)) ops++;
+    }
+  }
+  W.streamCursor = fullPass ? 0 : idx;
+  W.streamOps = ops;
+  if (W.dirtyLod && W.lodMesh) { W.lodMesh.instanceMatrix.needsUpdate = true; W.dirtyLod = false; }
+  if (W.dirtyM && W.boxMesh) { W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true; W.dirtyM = false; }
+  if (W.dirtyC && W.boxMesh) {
+    if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
+    if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
+    W.dirtyC = false;
+  }
+  return ops;
+}
+
+export function promoteAll() {
+  for (const b of W.buildings) if (b.lod === 1) promoteBuilding(b);
+  if (W.dirtyLod && W.lodMesh) { W.lodMesh.instanceMatrix.needsUpdate = true; W.dirtyLod = false; }
+  if (W.dirtyM && W.boxMesh) { W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true; W.dirtyM = false; }
+  if (W.dirtyC && W.boxMesh) {
+    if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
+    if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
+    W.dirtyC = false;
+  }
+}
+
+export function finalize(initialFocusX = 0, initialFocusZ = 0) {
+  const pack = getTexturePack();
+  W.texPack = pack;
+  const patch = makeShaderPatch(pack);
+  const boxes = W.pieces.filter((p: any) => p.shape === 0);
+  const cyls = W.pieces.filter((p: any) => p.shape === 1);
+  const mk = (geo: THREE.BufferGeometry, n: number, list: any[], key: string) => {
+    const count = Math.max(1, n);
+    const style = new THREE.InstancedBufferAttribute(new Float32Array(count), 1);
+    const matA  = new THREE.InstancedBufferAttribute(new Float32Array(count), 1);
+    const restP = new THREE.InstancedBufferAttribute(new Float32Array(count * 3), 3);
+    const structA = new THREE.InstancedBufferAttribute(new Float32Array(count * 4), 4);
+    const heatA = new THREE.InstancedBufferAttribute(new Float32Array(count * 4), 4);
+    structA.setUsage(THREE.DynamicDrawUsage);
+    heatA.setUsage(THREE.DynamicDrawUsage);
     geo.setAttribute('aStyle', style);
-    const mat = new THREE.MeshStandardMaterial({ roughness: 0.82, metalness: 0.05, flatShading: true });
-    mat.onBeforeCompile = shaderPatch;
-    const m = new THREE.InstancedMesh(geo, mat, Math.max(1, n));
+    geo.setAttribute('aMat', matA);
+    geo.setAttribute('aRestPos', restP);
+    geo.setAttribute('aStruct', structA);
+    geo.setAttribute('aHeatVar', heatA);
+    disposalLedger.track(geo, `pieces-geo-${key}`);
+    const mat = new THREE.MeshStandardMaterial({ roughness: 0.88, metalness: 0.04 });
+    disposalLedger.track(mat, `pieces-mat-${key}`);
+    mat.onBeforeCompile = patch;
+    mat.customProgramCacheKey = () => 'citybreak-v6-triplanar-pbr-' + key;
+    const m = new THREE.InstancedMesh(geo, mat, count);
     m.frustumCulled = false; m.castShadow = true; m.receiveShadow = true;
-    list.forEach((p, i) => { p.inst = i; p.mesh = m; style.setX(i, p.style); });
+    list.forEach((p, i) => {
+      p.inst = i; p.mesh = m;
+      style.setX(i, p.style);
+      matA.setX(i, p.matLayer);
+      restP.setXYZ(i, p.cx, p.cy, p.cz);
+    });
     m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     m.count = n;
-    return m;
+    return { m, structA, heatA };
   };
-  W.boxMesh = mk(new THREE.BoxGeometry(1, 1, 1), boxes.length, boxes);
-  W.cylMesh = mk(new THREE.CylinderGeometry(0.5, 0.5, 1, 14), cyls.length, cyls);
-  G.scene.add(W.boxMesh, W.cylMesh);
-  for (const b of W.buildings) {
+  const bPack = mk(new THREE.BoxGeometry(1, 1, 1), boxes.length, boxes, 'box');
+  const cPack = mk(new THREE.CylinderGeometry(0.5, 0.5, 1, 14), cyls.length, cyls, 'cyl');
+  W.boxMesh = bPack.m; W.boxStructAttr = bPack.structA; W.boxHeatAttr = bPack.heatA;
+  W.cylMesh = cPack.m; W.cylStructAttr = cPack.structA; W.cylHeatAttr = cPack.heatA;
+
+  // LOD1 proxy InstancedMesh (1 draw call for every distant building across 3.24 km²)
+  const lodCount = Math.max(1, W.buildings.length);
+  const lodGeo = disposalLedger.track(new THREE.BoxGeometry(1, 1, 1), 'lod-geo');
+  const lodMat = disposalLedger.track(new THREE.MeshStandardMaterial({ roughness: 0.90, metalness: 0.03 }), 'lod-mat');
+  W.lodMesh = new THREE.InstancedMesh(lodGeo, lodMat, lodCount);
+  W.lodMesh.frustumCulled = false; W.lodMesh.castShadow = false; W.lodMesh.receiveShadow = true;
+  W.lodMesh.count = W.buildings.length;
+
+  G.scene.add(W.boxMesh, W.cylMesh, W.lodMesh);
+
+  W.activeStatic = 0; W.promotedCount = 0; W.streamPromotes = 0; W.streamDemotes = 0;
+  for (let bi = 0; bi < W.buildings.length; bi++) {
+    const b = W.buildings[bi];
+    b.lodIdx = bi;
+    b.lod = 1;
     buildAdjacency(b);
+    tagBuildingRoles(b);
+    buildContactGraph(b);
+    floodFillBuilding(b);
     b.standing = b.pieces.length;
     const v = b.value / Math.max(1, b.pieces.length);
-    for (const p of b.pieces) { p.value = v; }
+    let ar = 0, ag = 0, ab = 0;
+    for (const p of b.pieces) {
+      // v6.0 Part I Gate Q1: real kg density * structural effective cross-section
+      const pm = computePieceMass(p);
+      p.massKg = pm.massKg;
+      p.mass = pm.massTonnes;
+      p.solverDensity = pm.solverDensity;
+      p.value = v;
+      p.demoted = true;
+      ar += p.r; ag += p.g; ab += p.bl;
+      _c1.setRGB(p.r, p.g, p.bl);
+      p.mesh.setColorAt(p.inst, _c1);
+      hidePiece(p);
+      gridInsert(p);
+    }
+    const inv = 1 / Math.max(1, b.pieces.length);
+    b.avgR = ar * inv; b.avgG = ag * inv; b.avgB = ab * inv;
+    _c1.setRGB(b.avgR, b.avgG, b.avgB);
+    W.lodMesh.setColorAt(bi, _c1);
+    writeLodMatrix(b, true);
   }
-  for (const p of W.pieces) {
-    writeStatic(p);
-    makeStaticCollider(p);
-    gridInsert(p);
-  }
+  if (W.lodMesh.instanceColor) W.lodMesh.instanceColor.needsUpdate = true;
+
+  // Promote initial window around focus (landmarks & bridges always stay LOD0)
+  streamBuildings(initialFocusX, initialFocusZ, Infinity);
+
+  W.boxMesh.geometry.attributes.aStyle.needsUpdate = true;
+  W.cylMesh.geometry.attributes.aStyle.needsUpdate = true;
+  W.boxMesh.geometry.attributes.aMat.needsUpdate = true;
+  W.cylMesh.geometry.attributes.aMat.needsUpdate = true;
+  W.boxMesh.geometry.attributes.aRestPos.needsUpdate = true;
+  W.cylMesh.geometry.attributes.aRestPos.needsUpdate = true;
   W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true;
+  W.lodMesh.instanceMatrix.needsUpdate = true;
   if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
   if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
-  W.boxMesh.geometry.attributes.aStyle.needsUpdate = true;
+  W.dirtyM = W.dirtyC = W.dirtyLod = false;
+  W.snapshots.length = 0;
+  // Initial single-writer Structure Buffer pack (R1 / Gate Q5)
+  syncStructureBuffer(true);
+}
+
+function resolvePieceRGB(p: any): [number, number, number] {
+  if (W.ghostSet.size > 0 && W.ghostSet.has(p)) return GHOST_RGB;
+  if (W.cutaway && p.state === 0) {
+    // R1 / Gate Q5: Cutaway reads role & unsupported state from single-writer structureBuffer
+    if (structureBuffer.count === W.pieces.length) {
+      const px = structureBuffer.readPiece(p.id);
+      if (!p.cladding && px.unsupported) return UNSUPPORTED_RGB;
+      return ROLE_RGB[px.role] || ROLE_RGB[1];
+    }
+    if (!p.cladding && (!p.roots || p.roots.length === 0)) return UNSUPPORTED_RGB;
+    return ROLE_RGB[p.role] || ROLE_RGB[1];
+  }
+  return computeDiegeticRGB(p);
 }
 
 function writeStatic(p: any) {
+  p._offset = false;
+  p._sagged = false;
   _v1.set(p.cx, p.cy, p.cz); _q1.identity();
   _s1.set(p.hx * 2, p.hy * 2, p.shape ? p.hx * 2 : p.hz * 2);
   _m1.compose(_v1, _q1, _s1);
   p.mesh.setMatrixAt(p.inst, _m1);
-  _c1.setRGB(p.r, p.g, p.bl);
+  if (p.collider && phys.world && phys.world.colliders.contains(p.collider.handle)) {
+    p.collider.setTranslation({ x: p.cx, y: p.cy, z: p.cz });
+    p.collider.setRotation({ x: 0, y: 0, z: 0, w: 1 });
+  }
+  const rgb = resolvePieceRGB(p);
+  _c1.setRGB(rgb[0], rgb[1], rgb[2]);
   p.mesh.setColorAt(p.inst, _c1);
+}
+
+// v6.0 Part III 3.5: Honest transform-based sag for standing weakened pieces (cond < 0.6).
+// Scales Y down up to 6% & tilts up to 5 deg toward least-supported neighbor read from Structure Buffer,
+// updating the Rapier static collider to match so visuals and collision ALWAYS agree.
+export function applySagDeformation(p: any) {
+  if (!p || p.state !== 0 || p.demoted || p.indestructible || p._offset) return;
+  const px = structureBuffer.count === W.pieces.length ? structureBuffer.readPiece(p.id) : { cond: p.cond ?? 1, hops: p.hops ?? 0 };
+  const cond = px.cond;
+  if (cond >= 0.6) {
+    if (p._sagged) { writeStatic(p); W.dirtyM = true; }
+    return;
+  }
+  const sev = clamp((0.6 - cond) / 0.6, 0, 1);
+  const scaleY = 1 - 0.06 * sev;
+  const dropY = -(p.hy * (1 - scaleY));
+  // Tilt up to 5 deg (0.08727 rad) toward neighbor with greatest root depth / lowest cond
+  let tx = 0, tz = 0, worst = -1;
+  const P = p.b?.pieces;
+  if (P && p.nb && p.nb.length) {
+    for (let k = 0; k < p.nb.length; k++) {
+      const o = P[p.nb[k]];
+      if (!o) continue;
+      const score = o.state !== 0 ? 500 : (structureBuffer.readPiece(o.id).hops + (1 - (o.cond ?? 1)) * 50);
+      if (score > worst) { worst = score; tx = o.cx - p.cx; tz = o.cz - p.cz; }
+    }
+  }
+  const len = Math.hypot(tx, tz);
+  const maxTilt = 0.08727 * sev; // 5 degrees
+  const rx = len > 0.05 ? (tz / len) * maxTilt : maxTilt * 0.35;
+  const rz = len > 0.05 ? -(tx / len) * maxTilt : 0;
+  _pos.set(p.cx, p.cy + dropY, p.cz);
+  _eu.set(rx, 0, rz);
+  _qq.setFromEuler(_eu);
+  _sc.set(p.hx * 2, p.hy * 2 * scaleY, p.shape ? p.hx * 2 : p.hz * 2);
+  _m1.compose(_pos, _qq, _sc);
+  p.mesh.setMatrixAt(p.inst, _m1);
+  if (p.collider && phys.world && phys.world.colliders.contains(p.collider.handle)) {
+    p.collider.setTranslation({ x: _pos.x, y: _pos.y, z: _pos.z });
+    p.collider.setRotation({ x: _qq.x, y: _qq.y, z: _qq.z, w: _qq.w });
+  }
+  p._sagged = true;
+  W.dirtyM = true;
 }
 
 function makeStaticCollider(p: any) {
   const R = phys.R;
+  const mat = MATERIALS[p.mat] || MATERIALS.concrete;
   const d = p.shape === 0 ? R.ColliderDesc.cuboid(p.hx, p.hy, p.hz) : R.ColliderDesc.cylinder(p.hy, p.hx);
-  d.setTranslation(p.cx, p.cy, p.cz).setFriction(0.8);
+  d.setTranslation(p.cx, p.cy, p.cz).setFriction(mat.friction ?? 0.75).setRestitution(mat.restitution ?? 0.08).setCollisionGroups(CG_WORLD);
   p.collider = phys.world.createCollider(d);
   phys.colliderToPiece.set(p.collider.handle, p);
+  W.activeStatic++;
 }
 
 export function setColor(p: any) {
-  const k = 1 - clamp(p.dmg, 0, 1) * 0.55;
-  _c1.setRGB(p.r * k, p.g * k, p.bl * k);
+  if (structureBuffer.count === W.pieces.length) {
+    structureBuffer.packSingle(p, W.boxStructAttr, W.cylStructAttr, W.boxHeatAttr, W.cylHeatAttr, W.ghostSet);
+  }
+  const rgb = resolvePieceRGB(p);
+  _c1.setRGB(rgb[0], rgb[1], rgb[2]);
   p.mesh.setColorAt(p.inst, _c1); W.dirtyC = true;
+  if (p.state === 0 && (p.cond ?? 1) < 0.6) applySagDeformation(p);
 }
 export function setRaw(p: any, r: number, g: number, b: number) { _c1.setRGB(r, g, b); p.mesh.setColorAt(p.inst, _c1); W.dirtyC = true; }
 
-const _pos = new THREE.Vector3(), _qq = new THREE.Quaternion(), _sc = new THREE.Vector3();
+// Instant structural cutaway toggle (hold TAB): pure instanceColor swap, zero material cloning.
+export function setCutaway(on: boolean) {
+  if (W.cutaway === on) return;
+  W.cutaway = on;
+  for (let i = 0; i < W.buildings.length; i++) {
+    const b = W.buildings[i];
+    if (b.lod !== 0) continue;
+    for (let j = 0; j < b.pieces.length; j++) {
+      const p = b.pieces[j];
+      if (p.state === 0 && !p.demoted) setColor(p);
+    }
+  }
+}
+
+export function setGhostPieces(list: any[]) {
+  const prev = W.ghostSet;
+  const next = new Set<any>(list);
+  W.ghostSet = next;
+  prev.forEach((p: any) => { if (!next.has(p) && p.state === 0 && !p.demoted) setColor(p); });
+  next.forEach((p: any) => { if (!prev.has(p) && p.state === 0 && !p.demoted) setColor(p); });
+}
+
+const _pos = new THREE.Vector3(), _qq = new THREE.Quaternion(), _sc = new THREE.Vector3(), _eu = new THREE.Euler();
+
+export function writeStaticOffset(p: any, dy = 0, rx = 0, rz = 0, dx = 0, dz = 0) {
+  p._offset = true;
+  _pos.set(p.cx + dx, p.cy + dy, p.cz + dz);
+  _eu.set(rx, 0, rz);
+  _qq.setFromEuler(_eu);
+  _sc.set(p.hx * 2, p.hy * 2, p.shape ? p.hx * 2 : p.hz * 2);
+  _m1.compose(_pos, _qq, _sc);
+  p.mesh.setMatrixAt(p.inst, _m1); W.dirtyM = true;
+}
+
 function writeMatrix(p: any, x, y, z, qx, qy, qz, qw) {
   _pos.set(x, y, z); _qq.set(qx, qy, qz, qw);
   _sc.set(p.hx * 2, p.hy * 2, p.shape ? p.hx * 2 : p.hz * 2);
@@ -190,24 +859,40 @@ export function hidePiece(p: any) {
 export function puff(p: any, n = 4, size = 3) {
   if (W.puff <= 0) return;
   W.puff--;
-  const m = MATERIALS[p.mat];
-  fx.dust(p.cx, p.cy, p.cz, m.dust, n, size, 3, 2);
+  // R1 / Gate Q5: dust colour driven directly by single-writer structureBuffer role byte
+  const col = structureBuffer.count === W.pieces.length ? structureBuffer.dustColorForPiece(p) : MATERIALS[p.mat].dust;
+  fx.dust(p.cx, p.cy, p.cz, col, n, size, 3, 2);
 }
+
+const SHRINK = SCALE_TABLE.dynamicClearance;
 
 // STATIC -> DYNAMIC (individual body)
 export function release(p: any, vx = 0, vy = 0, vz = 0, wx = 0, wy = 0, wz = 0, quiet = false) {
-  if (p.state !== 0) return;
+  if (p.state !== 0 || p.indestructible) return;
+  if (p.b.lod === 1) promoteBuilding(p.b);
   const R = phys.R, w = phys.world;
-  phys.colliderToPiece.delete(p.collider.handle);
-  w.removeCollider(p.collider, false);
-  const mat = MATERIALS[p.mat];
-  const body = w.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(p.cx, p.cy, p.cz).setLinvel(vx, vy, vz).setAngvel({ x: wx, y: wy, z: wz }).setLinearDamping(0.04).setAngularDamping(0.5));
-  const d = p.shape === 0 ? R.ColliderDesc.cuboid(p.hx, p.hy, p.hz) : R.ColliderDesc.cylinder(p.hy, p.hx);
-  d.setDensity(mat.density).setFriction(0.75).setRestitution(mat.restitution);
+  if (p.collider) {
+    phys.colliderToPiece.delete(p.collider.handle);
+    w.removeCollider(p.collider, false);
+    W.activeStatic--;
+  }
+  const mat = MATERIALS[p.mat] || MATERIALS.concrete;
+  const body = w.createRigidBody(
+    R.RigidBodyDesc.dynamic()
+      .setTranslation(p.cx, p.cy, p.cz)
+      .setLinvel(vx, vy, vz)
+      .setAngvel({ x: wx, y: wy, z: wz })
+      .setLinearDamping(mat.linearDamping ?? 0.12)
+      .setAngularDamping(mat.angularDamping ?? 0.5),
+  );
+  const dx = Math.max(0.03, p.hx - SHRINK), dy = Math.max(0.03, p.hy - SHRINK), dz = Math.max(0.03, p.hz - SHRINK);
+  const d = p.shape === 0 ? R.ColliderDesc.cuboid(dx, dy, dz) : R.ColliderDesc.cylinder(dy, dx);
+  const effDensity = p.solverDensity ?? mat.density;
+  d.setDensity(effDensity).setFriction(mat.friction ?? 0.75).setRestitution(mat.restitution ?? 0.08).setCollisionGroups(CG_DEBRIS);
   p.collider = w.createCollider(d, body);
   phys.colliderToPiece.set(p.collider.handle, p);
-  p.body = body; p.state = 1; p.t0 = G.time; p.synced = false; p.prevSp = 0;
-  W.dynOrder.push(p); W.dynCount++;
+  p.body = body; p.state = 1; p.moved = true; p._sagged = false; p.roots.length = 0; p.supported = false; p.demoted = false; p.t0 = G.time; p.synced = false; p.prevSp = 0; p.lowT = 0; p.fsT = 0;
+  W.dynOrder.push(p); W.dynCount++; W.dirtyStruct = true; W.lastCollapseAt = G.time;
   afterLeave(p, quiet);
 }
 
@@ -221,23 +906,30 @@ function afterLeave(p: any, quiet: boolean) {
 
 // STATIC cluster -> one rigid compound body (steel frames, chimneys, cranes)
 export function makeCompound(list: any[], vx = 0, vy = 0, vz = 0, tipX = 0, tipZ = 0) {
+  const valid = list.filter((p) => p.state === 0 && !p.indestructible);
+  if (valid.length === 0) return null;
+  if (valid[0].b.lod === 1) promoteBuilding(valid[0].b);
   const R = phys.R, w = phys.world;
   let cx = 0, cy = 0, cz = 0, top = -1e9;
-  for (const p of list) { cx += p.cx; cy += p.cy; cz += p.cz; top = Math.max(top, p.cy + p.hy); }
-  cx /= list.length; cy /= list.length; cz /= list.length;
+  for (const p of valid) { cx += p.cx; cy += p.cy; cz += p.cz; top = Math.max(top, p.cy + p.hy); }
+  cx /= valid.length; cy /= valid.length; cz /= valid.length;
   const body = w.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(cx, cy, cz).setLinvel(vx, vy, vz).setLinearDamping(0.02).setAngularDamping(0.3));
-  const comp = { body, pieces: list, t0: G.time, prevSp: 0, synced: false, mass: 0 };
-  for (const p of list) {
-    phys.colliderToPiece.delete(p.collider.handle);
-    w.removeCollider(p.collider, false);
-    const mat = MATERIALS[p.mat];
-    const d = p.shape === 0 ? R.ColliderDesc.cuboid(p.hx, p.hy, p.hz) : R.ColliderDesc.cylinder(p.hy, p.hx);
-    d.setTranslation(p.cx - cx, p.cy - cy, p.cz - cz).setDensity(mat.density).setFriction(0.7).setRestitution(0.05);
+  const comp = { body, pieces: valid, t0: G.time, prevSp: 0, synced: false, mass: 0 };
+  for (const p of valid) {
+    if (p.collider) {
+      phys.colliderToPiece.delete(p.collider.handle);
+      w.removeCollider(p.collider, false);
+      W.activeStatic--;
+    }
+    const mat = MATERIALS[p.mat] || MATERIALS.concrete;
+    const dx = Math.max(0.03, p.hx - SHRINK), dy = Math.max(0.03, p.hy - SHRINK), dz = Math.max(0.03, p.hz - SHRINK);
+    const d = p.shape === 0 ? R.ColliderDesc.cuboid(dx, dy, dz) : R.ColliderDesc.cylinder(dy, dx);
+    d.setTranslation(p.cx - cx, p.cy - cy, p.cz - cz).setDensity(p.solverDensity ?? mat.density).setFriction(mat.friction ?? 0.70).setRestitution(mat.restitution ?? 0.08).setCollisionGroups(CG_DEBRIS);
     p.collider = w.createCollider(d, body);
     phys.colliderToPiece.set(p.collider.handle, p);
-    p.state = 2; p.comp = comp; p.lx = p.cx - cx; p.ly = p.cy - cy; p.lz = p.cz - cz; p.t0 = G.time;
+    p.state = 2; p.moved = true; p._sagged = false; p.roots.length = 0; p.supported = false; p.demoted = false; p.comp = comp; p.lx = p.cx - cx; p.ly = p.cy - cy; p.lz = p.cz - cz; p.t0 = G.time;
     afterLeave(p, true);
-    W.dynCount++;
+    W.dynCount++; W.dirtyStruct = true; W.lastCollapseAt = G.time;
     comp.mass += p.mass;
   }
   W.compounds.push(comp);
@@ -245,7 +937,8 @@ export function makeCompound(list: any[], vx = 0, vy = 0, vz = 0, tipX = 0, tipZ
     const m = body.mass();
     body.applyImpulseAtPoint({ x: tipX * m, y: 0, z: tipZ * m }, { x: cx, y: top, z: cz }, true);
   }
-  fx.dust(cx, cy, cz, MATERIALS[list[0].mat].dust, 10, 6, 5, 3);
+  const dCol = structureBuffer.count === W.pieces.length ? structureBuffer.dustColorForPiece(valid[0]) : MATERIALS[valid[0].mat].dust;
+  fx.dust(cx, cy, cz, dCol, 10, 6, 5, 3);
   return comp;
 }
 
@@ -253,29 +946,32 @@ export function splitCompound(comp: any) {
   const w = phys.world, R = phys.R;
   if (!comp.body) return;
   const t = comp.body.translation(), q = comp.body.rotation(), lv = comp.body.linvel(), av = comp.body.angvel();
-  const qq = new THREE.Quaternion(q.x, q.y, q.z, q.w), v = new THREE.Vector3();
+  _qq.set(q.x, q.y, q.z, q.w);
   const live = comp.pieces.filter((p: any) => p.state === 2 && p.comp === comp);
   for (const p of live) {
     phys.colliderToPiece.delete(p.collider.handle);
-    v.set(p.lx, p.ly, p.lz).applyQuaternion(qq);
-    const vx = lv.x + av.y * v.z - av.z * v.y, vy = lv.y + av.z * v.x - av.x * v.z, vz = lv.z + av.x * v.y - av.y * v.x;
-    p._split = [t.x + v.x, t.y + v.y, t.z + v.z, vx, vy, vz];
+    _v1.set(p.lx, p.ly, p.lz).applyQuaternion(_qq);
+    const vx = lv.x + av.y * _v1.z - av.z * _v1.y, vy = lv.y + av.z * _v1.x - av.x * _v1.z, vz = lv.z + av.x * _v1.y - av.y * _v1.x;
+    p._split = [t.x + _v1.x, t.y + _v1.y, t.z + _v1.z, vx, vy, vz];
   }
   w.removeRigidBody(comp.body);
   comp.body = null;
   for (const p of live) {
-    const s = p._split; const mat = MATERIALS[p.mat];
-    const body = w.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(s[0], s[1], s[2]).setRotation(q).setLinvel(s[3], s[4], s[5]).setAngvel(av).setLinearDamping(0.04).setAngularDamping(0.5));
-    const d = p.shape === 0 ? R.ColliderDesc.cuboid(p.hx, p.hy, p.hz) : R.ColliderDesc.cylinder(p.hy, p.hx);
-    d.setDensity(mat.density).setFriction(0.75).setRestitution(mat.restitution);
+    const s = p._split; delete p._split; const mat = MATERIALS[p.mat] || MATERIALS.concrete;
+    const body = w.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(s[0], s[1], s[2]).setRotation(q).setLinvel(s[3], s[4], s[5]).setAngvel(av).setLinearDamping(mat.linearDamping ?? 0.10).setAngularDamping(mat.angularDamping ?? 0.45));
+    const dx = Math.max(0.03, p.hx - SHRINK), dy = Math.max(0.03, p.hy - SHRINK), dz = Math.max(0.03, p.hz - SHRINK);
+    const d = p.shape === 0 ? R.ColliderDesc.cuboid(dx, dy, dz) : R.ColliderDesc.cylinder(dy, dx);
+    d.setDensity(p.solverDensity ?? mat.density).setFriction(mat.friction ?? 0.70).setRestitution(mat.restitution ?? 0.08).setCollisionGroups(CG_DEBRIS);
     p.collider = w.createCollider(d, body);
     phys.colliderToPiece.set(p.collider.handle, p);
-    p.body = body; p.state = 1; p.comp = null; p.synced = false; p.t0 = G.time; p.prevSp = 0;
+    p.body = body; p.state = 1; p.comp = null; p.synced = false; p.t0 = G.time; p.prevSp = 0; p.lowT = 0;
     W.dynOrder.push(p);
   }
-  fx.dust(t.x, t.y, t.z, MATERIALS[live[0]?.mat || 'steel'].dust, 14, 8, 6, 3);
-  fx.shakeAt(t.x, t.y, t.z, 120);
+  const dCol = live[0] && structureBuffer.count === W.pieces.length ? structureBuffer.dustColorForPiece(live[0]) : MATERIALS[live[0]?.mat || 'steel'].dust;
+  fx.dust(t.x, t.y, t.z, dCol, 14, 8, 6, 3);
+  fx.shakeAt(t.x, t.y, t.z, 120, 1, (comp.mass || 12) * 1000);
   audio.thump(0.5, 55);
+  if (audio.impactTail && live[0]) audio.impactTail(live[0].mat, (comp.mass || 10) * 1000);
   const i = W.compounds.indexOf(comp); if (i >= 0) W.compounds.splice(i, 1);
 }
 
@@ -307,14 +1003,170 @@ function cullToBudget() {
     if (p.state !== 1) continue;
     if (p.body.isSleeping() || G.time - p.t0 > 12) { cullPiece(p, true); over--; }
   }
-  if (over > 40) { // way over budget in a huge collapse: the oldest awake pieces become a dust puff
+  if (over > 40) {
     for (let k = 0; k < order.length && over > 40; k++) { const p = order[k]; if (p.state === 1) { cullPiece(p, true); over--; } }
   }
-  if (over > 0) for (const c of [...W.compounds]) { // still over budget: settled compounds go
+  if (over > 0) for (const c of [...W.compounds]) {
     if (over <= 0) break;
     if (c.body && c.body.isSleeping()) for (const p of c.pieces) { if (p.state === 2) { cullPiece(p); over--; } }
   }
   W.dynOrder = order.filter((p: any) => p.state === 1 || p.state === 2);
+}
+
+// ---- Reverser tool: 3-deep compact piece & building structural/thermal snapshots ----
+export function takeSnapshot() {
+  const n = W.pieces.length;
+  const standing = new Uint8Array(n);
+  const emp = new Uint8Array(n);
+  const dmg = new Float32Array(n);
+  const cond = new Float32Array(n);
+  const temp = new Float32Array(n);
+  const spall = new Float32Array(n);
+  const timberMass = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = W.pieces[i];
+    standing[i] = p.state === 0 ? 1 : 0;
+    emp[i] = p.emp ? 1 : 0;
+    dmg[i] = p.dmg || 0;
+    cond[i] = p.cond ?? 1;
+    temp[i] = p.temp ?? 20;
+    spall[i] = p.spall || 0;
+    timberMass[i] = p.timberMass ?? 1;
+  }
+  const bn = W.buildings.length;
+  const bState = new Array(bn);
+  for (let j = 0; j < bn; j++) {
+    const b = W.buildings[j];
+    bState[j] = {
+      destroyed: !!b.destroyed,
+      intact: b.kind === 'bridge' ? !!b.intact : undefined,
+      lastMode: b.lastMode || 'NONE',
+      lastReport: b.lastReport || '',
+      collapseLog: b.collapseLog ? b.collapseLog.map((e: any) => ({ ...e })) : [],
+      srcs: b.srcs ? Array.from(b.srcs) : [],
+      gen: b.gen || 0,
+      reported: !!b.reported,
+    };
+  }
+  W.snapshots.push({ t: G.time, standing, emp, dmg, cond, temp, spall, timberMass, bState });
+  if (W.snapshots.length > W.maxSnapshots) W.snapshots.shift();
+  return W.snapshots.length;
+}
+
+export function restoreSnapshot(cx?: number, cz?: number, radius?: number): { restored: number; remaining: number } {
+  if (W.snapshots.length === 0) return { restored: 0, remaining: 0 };
+  const snap = W.snapshots.pop();
+  const w = phys.world;
+  const r2 = radius != null ? radius * radius : Infinity;
+  const changed = new Set<any>();
+  let restored = 0;
+  for (let i = 0; i < W.pieces.length; i++) {
+    const p = W.pieces[i];
+    if (cx != null && cz != null && r2 < Infinity) {
+      const dx = p.cx - cx, dz = p.cz - cz;
+      if (dx * dx + dz * dz > r2) continue;
+    }
+    const wantStand = snap.standing[i] === 1;
+    const sDmg = snap.dmg[i];
+    const sCond = snap.cond[i];
+    const sTemp = snap.temp[i];
+    const sSpall = snap.spall[i];
+    const sTimber = snap.timberMass[i];
+    const sEmp = snap.emp[i] === 1;
+    if (wantStand && p.state !== 0) {
+      if (p.state === 1 && p.body) {
+        phys.colliderToPiece.delete(p.collider.handle);
+        w.removeRigidBody(p.body); W.dynCount--;
+      } else if (p.state === 2 && p.comp) {
+        phys.colliderToPiece.delete(p.collider.handle);
+        if (p.collider) w.removeCollider(p.collider, false);
+        const c = p.comp; p.comp = null; W.dynCount--;
+        if (!c.pieces.some((q: any) => q.state === 2 && q.comp === c)) {
+          if (c.body) w.removeRigidBody(c.body);
+          c.body = null; const ci = W.compounds.indexOf(c); if (ci >= 0) W.compounds.splice(ci, 1);
+        }
+      }
+      p.body = null; p.comp = null; p.collider = null;
+      p.state = 0; p.dmg = sDmg; p.cond = sCond; p.temp = sTemp; p.spall = sSpall; p.timberMass = sTimber; p.emp = sEmp;
+      p._spallT = 0; p.moved = false; p.cleanCut = false; p.counted = false; p.lowT = 0; p.prevSp = 0; p.hitCd = 0;
+      if (p.b.lod === 0) { p.demoted = false; makeStaticCollider(p); writeStatic(p); }
+      else { p.demoted = true; hidePiece(p); }
+      changed.add(p.b);
+      restored++;
+    } else if (wantStand && p.state === 0) {
+      const diff =
+        p._offset ||
+        p.moved ||
+        p.cleanCut ||
+        p.emp !== sEmp ||
+        Math.abs((p.dmg || 0) - sDmg) > 0.001 ||
+        Math.abs((p.cond ?? 1) - sCond) > 0.001 ||
+        Math.abs((p.temp ?? 20) - sTemp) > 0.05 ||
+        Math.abs((p.spall || 0) - sSpall) > 0.001 ||
+        Math.abs((p.timberMass ?? 1) - sTimber) > 0.001;
+      if (diff) {
+        p.dmg = sDmg; p.cond = sCond; p.temp = sTemp; p.spall = sSpall; p.timberMass = sTimber; p.emp = sEmp;
+        p._spallT = 0; p.moved = false; p.cleanCut = false;
+        if (!p.demoted) writeStatic(p);
+        changed.add(p.b);
+        restored++;
+      }
+    }
+  }
+  W.dynOrder = W.dynOrder.filter((p: any) => p.state === 1 || p.state === 2);
+  // Also include buildings that have active pending collapse actions or metadata drift
+  for (let j = 0; j < W.buildings.length; j++) {
+    const b = W.buildings[j];
+    const bs = snap.bState?.[j];
+    const pending = W.hasPendingActions && W.hasPendingActions(b);
+    if (!changed.has(b) && !pending && (!bs || (b.lastMode === bs.lastMode && b.gen === bs.gen && !!b.destroyed === bs.destroyed))) {
+      continue;
+    }
+    changed.add(b);
+    let st = 0;
+    for (const p of b.pieces) if (p.state === 0) st++;
+    b.standing = st;
+    b.fallen = b.pieces.length - st;
+    b.dirty = false;
+    b.lastHitPiece = null;
+    if (bs) {
+      b.lastMode = bs.lastMode;
+      b.lastReport = bs.lastReport;
+      if (b.collapseLog) {
+        b.collapseLog.length = 0;
+        for (const e of bs.collapseLog) b.collapseLog.push({ ...e });
+      }
+      b.srcs.clear();
+      for (const s of bs.srcs) b.srcs.add(s);
+      b.gen = bs.gen;
+      b.reported = bs.reported;
+    } else {
+      b.gen = 0;
+      b.lastMode = 'NONE';
+    }
+    if (b.kind === 'bridge') {
+      const deckUp = (b.deckPieces || []).filter((dp: any) => dp.state === 0).length;
+      b.intact = b.deckPieces?.length ? deckUp === b.deckPieces.length : (bs?.intact ?? true);
+      b.destroyed = !b.intact;
+    } else if (b.kind === 'building' && !b.landmark) {
+      const threshold = b.isGrandSpire ? (b.corePieces || 0) + (b.shellPieces || 0) * 0.22 : b.pieces.length * 0.22;
+      b.destroyed = st <= threshold && b.pieces.length > 0;
+    } else {
+      b.destroyed = st === 0 && b.pieces.length > 0;
+    }
+    buildContactGraph(b);
+    floodFillBuilding(b);
+  }
+  if (W.onRestore) W.onRestore(changed);
+  if (changed.size > 0) {
+    W.dirtyM = W.dirtyC = true;
+    W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true;
+    if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
+    if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
+    W.dirtyM = W.dirtyC = false;
+  }
+  syncStructureBuffer(true);
+  return { restored, remaining: W.snapshots.length };
 }
 
 let cullTimer = 0;
@@ -322,6 +1174,67 @@ export function updatePieces(dt: number) {
   W.frame++; W.puff = 14;
   let awake = 0;
   const order = W.dynOrder, f = W.frame, tnow = G.time;
+  // budget headroom for phased wakes (5% of the cap) — the end-of-frame cap
+  // loop trims any overshoot, so the hard limit holds exactly.
+  const wakeMargin = Math.floor(STRUCT_CFG.MAX_AWAKE * 0.05);
+  // Physics-audit fix: FIFO slice-rotation for cap force-sleeps (replaces any notion of
+  // permanent mid-air freezes). Frozen fast-movers queue for run-slices:
+  //   (1) HAND-OVER: while frozen bodies wait, runners whose protected slice (0.35 s of
+  //       continuous motion) is over freeze WITH exact velocity memory to free slots —
+  //       so with awake == cap exactly, slots still rotate;
+  //   (2) SERVICE: the longest-waiting frozen bodies wake (budget-limited, FIFO by
+  //       last-service time). Every service = a real 0.35 s motion slice; worst-case
+  //       service latency = (population / cap) × slice, and when pressure ends (no
+  //       waiters) resumed bodies run free until they settle. The hard cap holds exactly
+  //       and every frozen body keeps completing its trajectory in slices.
+  {
+    const SLICE = 0.35;
+    let waiters = 0;
+    for (let i = 0; i < order.length; i++) {
+      const p = order[i];
+      if (p.state === 1 && p.fsT && !p.fsResumed) waiters++;
+    }
+    if (waiters > 0) {
+      for (let i = 0; i < order.length && waiters > 0; i++) {
+        const p = order[i];
+        if (p.state !== 1 || !p.body || p.body.isSleeping()) continue;
+        if (tnow - p.t0 <= 0.25) continue;                      // fresh-body grace
+        if ((p.lowT || 0) > 0.05) continue;                     // nearly settled — leave be
+        if (p.fsT && p.fsResumed && tnow - (p.fsLastService || 0) < SLICE) continue; // protected slice
+        const v = p.body.linvel(), av = p.body.angvel();
+        p.fsVel = { x: v.x, y: v.y, z: v.z };
+        p.fsAng = { x: av.x, y: av.y, z: av.z };
+        p.fsT = tnow; p.fsResumed = false;
+        p.body.sleep();
+        waiters--;
+      }
+    }
+    let awakeNow = 0;
+    for (let i = 0; i < order.length; i++) {
+      const p = order[i];
+      if (p.state === 1 && p.body && !p.body.isSleeping()) awakeNow++;
+    }
+    const wakeBudget = STRUCT_CFG.MAX_AWAKE - wakeMargin;
+    const candidates: any[] = [];
+    for (let i = 0; i < order.length; i++) {
+      const p = order[i];
+      if (p.state !== 1 || !p.fsT || p.fsResumed) continue;
+      candidates.push(p);
+    }
+    if (candidates.length) {
+      candidates.sort((a, b) => (a.fsLastService || -1e12) - (b.fsLastService || -1e12));
+      for (const p of candidates) {
+        if (awakeNow >= wakeBudget) break;
+        const body = p.body;
+        body.wakeUp();
+        if (p.fsVel) body.setLinvel(p.fsVel, true);
+        if (p.fsAng) body.setAngvel(p.fsAng, true);
+        p.fsResumed = true; p.fsResumeFrame = f; p.fsLastService = tnow;
+        p.synced = false; p.lowT = 0;
+        awakeNow++;
+      }
+    }
+  }
   for (let i = 0; i < order.length; i++) {
     const p = order[i];
     if (p.state !== 1) continue;
@@ -337,20 +1250,41 @@ export function updatePieces(dt: number) {
     writeMatrix(p, t.x, t.y, t.z, q.x, q.y, q.z, q.w);
     if ((f + p.id) % 3 === 0) {
       const v = body.linvel(); const sp = Math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+      const av = body.angvel(); const asp = Math.sqrt(av.x * av.x + av.y * av.y + av.z * av.z);
       if (W.onFast && tnow - p.t0 > 0.05) W.onFast(p, sp, t, v);
       p.prevSp = sp;
-      // settle early: slow for ~0.7 s -> force sleep (sleeping steps are nearly free)
-      if (sp < 0.9 && tnow - p.t0 > 0.8) { p.lowT = (p.lowT || 0) + 0.05; if (p.lowT > 0.6) { body.sleep(); p.lowT = 0; } } else p.lowT = 0;
+      // v6.0 Part I 1.5 / B1 Secondary Settle: sleep only when < 0.05 m/s AND < 0.02 rad/s for 0.6 s
+      const age = tnow - p.t0;
+      const verySlow = sp < SOLVER_V6.sleepLinSpeed && asp < SOLVER_V6.sleepAngSpeed && age > SOLVER_V6.minAwakeAgeS;
+      const oldCreep = age > 8.0 && sp < 0.22 && asp < 0.12;
+      if (verySlow || oldCreep) {
+        p.lowT = (p.lowT || 0) + Math.min(0.2, dt * 3);
+        if (p.lowT >= SOLVER_V6.sleepDwellS) { body.sleep(); p.lowT = 0; p.fsT = 0; }
+      } else {
+        p.lowT = 0;
+      }
     }
   }
   for (let i = 0; i < W.compounds.length; i++) {
     const c = W.compounds[i];
     if (!c.body) continue;
+    // budget-limited resume for force-slept compounds (FIFO slice policy above paces them)
+    if (c.fsT && !c.fsResumed && awake < STRUCT_CFG.MAX_AWAKE - wakeMargin) {
+      c.body.wakeUp();
+      if (c.fsVel) c.body.setLinvel(c.fsVel, true);
+      if (c.fsAng) c.body.setAngvel(c.fsAng, true);
+      c.fsResumed = true; c.fsResumeFrame = f; c.synced = false;
+    }
     const asleep = c.body.isSleeping();
     if (asleep && c.synced) continue;
     c.synced = asleep;
     if (!asleep) awake += c.pieces.length;
     const t = c.body.translation(), q = c.body.rotation();
+    if (t.y < -30) {
+      for (const p of [...c.pieces]) if (p.state === 2 && p.comp === c) cullPiece(p);
+      i--;
+      continue;
+    }
     _qq.set(q.x, q.y, q.z, q.w);
     for (const p of c.pieces) {
       if (p.state !== 2 || p.comp !== c) continue;
@@ -360,19 +1294,92 @@ export function updatePieces(dt: number) {
     if (!asleep && (f + i) % 3 === 0) {
       const v = c.body.linvel(); const sp = Math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
       const age = tnow - c.t0;
-      if ((age > 0.35 && c.prevSp > 9 && sp < c.prevSp * 0.45) || age > 5) { splitCompound(c); i--; continue; }
+      const impacted = age > 0.35 && c.prevSp > 9 && sp < c.prevSp * 0.45;
+      if (impacted && W.onCompoundImpact) W.onCompoundImpact(c, c.prevSp, t);
+      if (impacted || age > 5) { splitCompound(c); i--; continue; }
       c.prevSp = Math.max(sp, c.prevSp * 0.9);
     }
   }
+  // Constitutional awake-body cap (<= 1200): sleep oldest pieces first, never delete.
+  // Backstop for the FIFO slice-rotation above: pass 1 sleeps bodies the settle detector
+  // has watched come to rest (physically honest); pass 2 freezes movers with exact
+  // velocity memory (the slice queue resumes the trajectory); pass 3 (relaxed) re-freezes
+  // even recently resumed bodies as absolute last resort, never one resumed THIS frame.
+  const enforceCap = (relaxed: boolean) => {
+    let excess = awake - STRUCT_CFG.MAX_AWAKE;
+    if (excess <= 0) return;
+    const eligible = (p: any) =>
+      p.state === 1 && p.body && !p.body.isSleeping() && tnow - p.t0 > 0.25;
+    // pass 1: at-rest bodies (settle dwell accumulating) — physically honest sleep.
+    for (let i = 0; i < order.length && excess > 0; i++) {
+      const p = order[i];
+      if (!eligible(p)) continue;
+      if ((p.lowT || 0) < 0.2) continue;
+      p.body.sleep(); p.fsT = 0; p.fsResumed = false;
+      excess--; awake--;
+    }
+    // pass 2: movers (oldest first) — freeze WITH velocity memory for the slice queue.
+    for (let i = 0; i < order.length && excess > 0; i++) {
+      const p = order[i];
+      if (!eligible(p)) continue;
+      const v = p.body.linvel(), av = p.body.angvel();
+      p.fsVel = { x: v.x, y: v.y, z: v.z };
+      p.fsAng = { x: av.x, y: av.y, z: av.z };
+      p.fsT = tnow; p.fsResumed = false;
+      p.body.sleep();
+      excess--; awake--;
+    }
+    for (let i = 0; i < W.compounds.length && excess > 0; i++) {
+      const c = W.compounds[i];
+      if (!c.body || c.body.isSleeping() || tnow - c.t0 <= 0.5) continue;
+      const v = c.body.linvel(), av = c.body.angvel();
+      c.fsVel = { x: v.x, y: v.y, z: v.z };
+      c.fsAng = { x: av.x, y: av.y, z: av.z };
+      c.fsT = tnow; c.fsResumed = false;
+      c.body.sleep();
+      excess -= c.pieces.length;
+      awake = Math.max(0, awake - c.pieces.length);
+    }
+    // pass 3 (relaxed only): last resort, never a body resumed THIS frame.
+    if (!relaxed) return;
+    for (let i = 0; i < order.length && excess > 0; i++) {
+      const p = order[i];
+      if (!eligible(p)) continue;
+      if (p.fsResumed && p.fsResumeFrame === f) continue;
+      const v = p.body.linvel(), av = p.body.angvel();
+      p.fsVel = { x: v.x, y: v.y, z: v.z };
+      p.fsAng = { x: av.x, y: av.y, z: av.z };
+      p.fsT = tnow; p.fsResumed = false;
+      p.body.sleep();
+      excess--; awake--;
+    }
+    for (let i = 0; i < W.compounds.length && excess > 0; i++) {
+      const c = W.compounds[i];
+      if (!c.body || c.body.isSleeping() || tnow - c.t0 <= 0.5) continue;
+      if (c.fsResumed && c.fsResumeFrame === f) continue;
+      const v = c.body.linvel(), av = c.body.angvel();
+      c.fsVel = { x: v.x, y: v.y, z: v.z };
+      c.fsAng = { x: av.x, y: av.y, z: av.z };
+      c.fsT = tnow; c.fsResumed = false;
+      c.body.sleep();
+      excess -= c.pieces.length;
+      awake = Math.max(0, awake - c.pieces.length);
+    }
+  };
+  enforceCap(false);
+  enforceCap(true); // last resort: keep the hard cap exactly
   W.awake = awake;
   cullTimer += dt;
   if (cullTimer > 0.5) { cullTimer = 0; cullToBudget(); }
+  if (W.dirtyLod && W.lodMesh) { W.lodMesh.instanceMatrix.needsUpdate = true; W.dirtyLod = false; }
   if (W.dirtyM) { W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true; W.dirtyM = false; }
   if (W.dirtyC) {
     if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
     if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
     W.dirtyC = false;
   }
+  W.uniforms.uTime.value = CLOCK.now;
+  if (W.dirtyStruct) syncStructureBuffer(false);
   return awake;
 }
 
@@ -381,28 +1388,61 @@ function syncBody(p: any, body: any) {
   writeMatrix(p, t.x, t.y, t.z, q.x, q.y, q.z, q.w);
 }
 
-// Reset: restore every piece from stored state (no regeneration)
-export function resetPieces() {
+// Reset: restore every piece from stored state + reset LOD window to (0, 0) (zero regeneration, exact parity)
+export function resetPieces(focusX = 0, focusZ = 0) {
   const w = phys.world;
   for (const c of W.compounds) if (c.body) { w.removeRigidBody(c.body); c.body = null; }
   W.compounds.length = 0;
+  W.cutaway = false;
+  W.ghostSet.clear();
+  W.lastReport = '';
+  W.lastReportAt = -99;
   for (const p of W.pieces) {
-    if (p.state === 0) {
-      if (p.dmg > 0 || p.emp) { p.dmg = 0; p.emp = false; writeStatic(p); }
-      p.counted = false; p.hitCd = 0;
-      continue;
-    }
+    if (p._split) delete p._split;
     if (p.state === 1 && p.body) { phys.colliderToPiece.delete(p.collider.handle); w.removeRigidBody(p.body); }
     else if (p.state === 2 && p.collider) { phys.colliderToPiece.delete(p.collider.handle); }
+    else if (p.state === 0) {
+      const dirtyLook = p.dmg > 0 || p.emp || p.cond < 1 || p.temp > 20.5 || p.spall > 0 || (p.timberMass ?? 1) < 1 || p.moved || p._offset || p._sagged;
+      p.dmg = 0; p.emp = false; p.cond = 1.0; p.temp = 20.0; p.spall = 0; p._spallT = 0; p.timberMass = 1.0; p.moved = false; p.cleanCut = false; p._offset = false; p._sagged = false;
+      if (dirtyLook && !p.demoted) writeStatic(p);
+      p.counted = false; p.hitCd = 0; p.lowT = 0; p.prevSp = 0; p.fsT = 0;
+      continue;
+    }
     p.body = null; p.comp = null; p.collider = null;
-    p.state = 0; p.dmg = 0; p.counted = false; p.hitCd = 0;
-    makeStaticCollider(p);
-    writeStatic(p);
+    p.state = 0; p.dmg = 0; p.emp = false; p.cond = 1.0; p.temp = 20.0; p.spall = 0; p._spallT = 0; p.timberMass = 1.0; p.moved = false; p.cleanCut = false; p._offset = false; p._sagged = false;
+    p.counted = false; p.hitCd = 0; p.lowT = 0; p.prevSp = 0; p.fsT = 0;
+    if (p.b.lod === 0) {
+      p.demoted = false;
+      makeStaticCollider(p);
+      writeStatic(p);
+    } else {
+      p.demoted = true;
+      hidePiece(p);
+    }
   }
-  W.dynOrder.length = 0; W.dynCount = 0;
-  for (const b of W.buildings) { b.standing = b.pieces.length; b.destroyed = false; b.fallen = 0; b.dirty = false; b.srcs.clear(); b.sliced = -99; b.timers = 0; b.passFrac = 0; }
-  W.dirtyM = W.dirtyC = true;
+  W.dynOrder.length = 0; W.dynCount = 0; W.awake = 0; cullTimer = 0; W.snapshots.length = 0;
+  for (const b of W.buildings) {
+    const hadChange = b.fallen > 0 || b.gen > 0 || b.lastMode !== 'NONE' || b.dirty;
+    b.standing = b.pieces.length; b.destroyed = false; b.fallen = 0; b.dirty = false;
+    b.srcs.clear(); b.sliced = -99; b.timers = 0; b.passFrac = 0; b.lastX = b.cx; b.lastZ = b.cz;
+    b.gen = 0; b.lastMode = 'NONE'; b.lastReport = ''; b.lastGraphRebuild = -99;
+    if (hadChange) { buildContactGraph(b); floodFillBuilding(b); }
+  }
+  // Deterministically align LOD0/LOD1 with initial focus window for exact collider parity across resets
+  const p2 = WORLD.stream.promoteDist * WORLD.stream.promoteDist;
+  for (const b of W.buildings) {
+    const dx = b.cx - focusX, dz = b.cz - focusZ;
+    const wantLod0 = b.alwaysLod0 || (dx * dx + dz * dz <= p2);
+    if (wantLod0 && b.lod === 1) promoteBuilding(b);
+    else if (!wantLod0 && b.lod === 0) demoteBuilding(b, true);
+  }
+  W.streamCursor = 0;
+  W.dirtyM = W.dirtyC = W.dirtyLod = true;
   W.boxMesh.instanceMatrix.needsUpdate = true; W.cylMesh.instanceMatrix.needsUpdate = true;
+  W.lodMesh.instanceMatrix.needsUpdate = true;
   if (W.boxMesh.instanceColor) W.boxMesh.instanceColor.needsUpdate = true;
   if (W.cylMesh.instanceColor) W.cylMesh.instanceColor.needsUpdate = true;
+  W.dirtyM = W.dirtyC = W.dirtyLod = false;
+  W.lastCollapseAt = -99;
+  syncStructureBuffer(true);
 }
