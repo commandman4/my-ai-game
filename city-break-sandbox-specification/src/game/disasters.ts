@@ -50,7 +50,9 @@ export const disasters: any = {
     audio.explosion(2); bus.emit('volcano', { x: pt.x, z: pt.z });
   },
   start_storm(pt, m) {
-    list.push({ kind: 'storm', t: 0, life: 22, m, x: pt.x, z: pt.z, acc: 0, pAcc: 0, a: rnd() * 6.28 });
+    // v6.7: the promised visible storm cloud now hangs over the storm and drifts with it
+    const cloud = fx.stormCloud(pt.x, pt.z, 26);
+    list.push({ kind: 'storm', t: 0, life: 22, m, x: pt.x, z: pt.z, acc: 0, pAcc: 0, a: rnd() * 6.28, cloud });
     audio.whoosh(6, 200, 0.4); bus.emit('storm', { x: pt.x, z: pt.z });
   },
   start_tsunami(pt, m) {
@@ -175,6 +177,10 @@ export const disasters: any = {
   u_storm(d, dt) {
     d.a += dt * 0.3; d.x += Math.cos(d.a) * 10 * dt; d.z += Math.sin(d.a) * 10 * dt;
     d.x = clamp(d.x, -850, 850); d.z = clamp(d.z, -850, 850);
+    if (d.cloud && d.cloud.userData && !d.cloud.userData.dying) {
+      d.cloud.position.x += (d.x - d.cloud.position.x) * Math.min(1, dt * 1.4);
+      d.cloud.position.z += (d.z - d.cloud.position.z) * Math.min(1, dt * 1.4);
+    }
     const R = 80 * d.m;
     d.pAcc += dt;
     if (d.pAcc >= 1 / 30) {
@@ -198,6 +204,8 @@ export const disasters: any = {
       }
       if (best) weapons.lightning(best.cx, best.cy + best.hy, best.cz, 28, 'lightning', 5, 16);
       else weapons.lightning(d.x + rr(-R, R), 0.5, d.z + rr(-R, R), 14, 'lightning', 2, 10);
+      // light the cloud from within as the bolt fires
+      fx.stormFlash(d.x, d.z, 1);
     }
   },
   u_tsunami(d, dt) {

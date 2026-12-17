@@ -15,7 +15,7 @@
 import * as THREE from 'three';
 import { ROLE } from './structure';
 
-export const V6_VERSION = '6.6';
+export const V6_VERSION = '6.7';
 export const V6_CODENAME = 'THE PHYSICS FIX PASS';
 
 // ---- C-20: SINGLE CANONICAL TIME SOURCE ----

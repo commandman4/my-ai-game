@@ -52,6 +52,13 @@ npm run preview
 - **Structural inspection & shortcuts:** Hold **`TAB`** for structural load-path cutaway (with hover collapse-prediction ghost) · `G` detonate placed TNT/C4 · `Z` toggle slow motion · `C` cinematic wide shot · `V` cycle lighting setup (Overcast 09:00 / Hard Sun 14:00 / Low Sun 18:30 / Night Fire-Lit) · `U` cycle weather (Clear / Rain / Storm) · `Backspace` reset city.
 - **Diagnostics & v6.5 Shader Atlas Debug Views (`F3`–`F10`):** `F1` performance line (`med / p99 / >33 ms`) · `F2` structure/thermal HUD · `F3` Structure roles (`Shift+F3` 1.8 m reference cube) · `F4` Condition (`Shift+F4` G1–G7 geometry audit) · `F5` Root depth · `F6` Damage · `F7` Albedo flat · `F8` `#ifdef DEBUG_FETCHES` per-shader fetch budget map · `F9` Emissive Ownership (`Shift+F9` / `Shift+F1` full stats panel) · `F10` Overdraw heat map.
 
+## v6.7 Highlights — *The Senses Update*
+
+- **Real sound (external CC0 assets):** 45 real recordings imported from **sfx-kit** ([wyzowl/sfx-kit](https://github.com/wyzowl/sfx-kit), CC0-1.0) — thunder, booms, mass-graded impacts, metal crashes, whooshes, glass, UI — converted to mono 44.1 kHz OGG/Vorbis and inlined as data-URLs (`src/game/sfxData.ts`, 445 KB, **zero runtime URLs**). The audio engine is now a **sample-playback mixer** (layers, pitch/pan variation, sidechain duck, 8-impact/s budget kept): no oscillator synthesis for events (see `audio/CREDIT-sfx-kit.md`).
+- **The promised storm cloud:** the Thunderstorm tool now hangs a dark, slowly-churning 13-puff cumulus mass over the storm that **drifts with it** and **lights from within on every strike** (`fx.stormCloud` / `fx.stormFlash`) — the cloud described in the tool card since v6.0 now exists.
+- **Lightning rebuilt:** bolts are crossed-ribbon meshes (visible from any angle) in a 30-slot pool that **recycles the oldest bolt instead of silently dropping the strike** (the old 12-slot pool dropped chains during storms).
+- **Physics feel:** explosion camera shake now scales with blast size, explosion audio scales with power × radius, and impacts stay mass-graded (25 t slab → deep impact sample, 80 kg → light) through the new sample engine. All engine physics from v6.6 is untouched.
+
 ## v6.6 Highlights — *The Physics Fix Pass*
 
 - **Unified projectile gravity (`9.81 m/s²`, Appendix F):** every thrown mass now falls at real-world g — tank shells (were `35`), plane bombs (were `25`), volcano/lava bombs (were `22`, launch speeds rescaled to keep the design envelope), pedestrian knockback (was `17`). Helicopter missiles keep their thrust-compensated lift term (`0`) and say so where they differ. Closed-form `ballisticVelocity` low-arc solver (`tan θ = (v² − √disc) / (gR)`) with range/launch-speed assertions.

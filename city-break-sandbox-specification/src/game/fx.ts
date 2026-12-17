@@ -195,14 +195,32 @@ export const fx: any = {
       const m = new THREE.Mesh(sg, new THREE.MeshBasicMaterial({ color: 0xfff0c0, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
       m.visible = false; m.userData = { life: 0, max: 1, r: 1 }; m.renderOrder = 4; scene.add(m); fx.domes.push(m);
     }
-    // bolts
+    // bolts — crossed-ribbon pairs (visible from any angle), 30-slot pool.
+    // v6.7: never drop a strike: when the pool is full the OLDEST bolt is recycled.
     fx.bolts = [];
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 30; i++) {
+      const N = 14;
       const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(24 * 3), 3));
-      const l = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xbfd8ff, transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false }));
-      l.visible = false; l.frustumCulled = false; l.userData = { life: 0 }; scene.add(l); fx.bolts.push(l);
+      const pos = new Float32Array(N * 2 * 2 * 3); // 2 strips x N points x 2 sides
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      const idx: number[] = [];
+      for (let s = 0; s < 2; s++) {
+        const base = s * N * 2;
+        for (let k = 0; k < N - 1; k++) {
+          const a = base + k * 2;
+          idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+        }
+      }
+      geo.setIndex(idx);
+      const l = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+        color: 0xbfd8ff, transparent: true, opacity: 1, blending: THREE.AdditiveBlending,
+        depthWrite: false, side: THREE.DoubleSide,
+      }));
+      l.visible = false; l.frustumCulled = false; l.userData = { life: 0 }; l.renderOrder = 5;
+      scene.add(l); fx.bolts.push(l);
     }
+    // storm clouds (the Thunderstorm tool's promised cloud — v6.7)
+    fx.clouds = [];
     // scorch decals
     const dg = new THREE.CircleGeometry(1, 20); dg.rotateX(-Math.PI / 2);
     fx.decals = []; fx.decalI = 0;
@@ -347,16 +365,85 @@ export const fx: any = {
   },
   clearDecals() { fx.decals.forEach((d) => (d.visible = false)); },
   bolt(a, b, color = 0xbfd8ff) {
-    const l = fx.bolts.find((q) => q.userData.life <= 0); if (!l) return;
-    const p = l.geometry.attributes.position.array; const N = 24;
+    // recycle the oldest live bolt rather than dropping the strike (pool discipline)
+    let l = fx.bolts.find((q) => q.userData.life <= 0);
+    if (!l) {
+      l = fx.bolts.reduce((acc, q) => (q.userData.life < acc.userData.life ? q : acc), fx.bolts[0]);
+    }
+    const N = 14;
+    const pos = l.geometry.attributes.position.array;
+    // jagged centre line
+    const pts: { x: number; y: number; z: number }[] = [];
     for (let i = 0; i < N; i++) {
-      const t = i / (N - 1), j = i === 0 || i === N - 1 ? 0 : 1.2;
-      p[i * 3] = a.x + (b.x - a.x) * t + (rnd() - 0.5) * j;
-      p[i * 3 + 1] = a.y + (b.y - a.y) * t + (rnd() - 0.5) * j;
-      p[i * 3 + 2] = a.z + (b.z - a.z) * t + (rnd() - 0.5) * j;
+      const t = i / (N - 1), j = i === 0 || i === N - 1 ? 0 : 1.35;
+      pts.push({
+        x: a.x + (b.x - a.x) * t + (rnd() - 0.5) * j,
+        y: a.y + (b.y - a.y) * t + (rnd() - 0.5) * j,
+        z: a.z + (b.z - a.z) * t + (rnd() - 0.5) * j,
+      });
+    }
+    // two crossed ribbon strips around the centre line (billboard-ish from any view)
+    const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+    const dl = Math.hypot(dx, dy, dz) || 1;
+    const up = Math.abs(dy / dl) > 0.9 ? { x: 1, y: 0, z: 0 } : { x: 0, y: 1, z: 0 };
+    let px = up.y * dz - up.z * dy, py = up.z * dx - up.x * dz, pz = up.x * dy - up.y * dx;
+    const pl = Math.hypot(px, py, pz) || 1; px /= pl; py /= pl; pz /= pl;
+    const qx = (dy * pz - dz * py) / dl, qy = (dz * px - dx * pz) / dl, qz = (dx * py - dy * px) / dl;
+    for (let s = 0; s < 2; s++) {
+      const nx = s === 0 ? px : qx, ny = s === 0 ? py : qy, nz = s === 0 ? pz : qz;
+      for (let i = 0; i < N; i++) {
+        const t = i / (N - 1);
+        const w = 0.85 * (1 - 0.55 * t) + 0.12; // tapers toward the strike point
+        const o = (s * N * 2 + i * 2) * 3;
+        pos[o] = pts[i].x + nx * w; pos[o + 1] = pts[i].y + ny * w; pos[o + 2] = pts[i].z + nz * w;
+        pos[o + 3] = pts[i].x - nx * w; pos[o + 4] = pts[i].y - ny * w; pos[o + 5] = pts[i].z - nz * w;
+      }
     }
     l.geometry.attributes.position.needsUpdate = true; l.material.color.set(color);
-    l.visible = true; l.userData.life = 0.18; l.material.opacity = 1;
+    l.visible = true; l.userData.life = 0.22; l.material.opacity = 1;
+  },
+  // v6.7: the Thunderstorm tool's promised visible cloud — a dark, slowly-churning
+  // cumulus mass that hangs over the storm and lights from within on each strike.
+  stormCloud(x: number, z: number, life = 22) {
+    const grp = new THREE.Group();
+    const geo = fx._cloudGeo || (fx._cloudGeo = new THREE.SphereGeometry(1, 12, 9));
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0x272b34, roughness: 1, metalness: 0, emissive: 0x0b0d14,
+      transparent: true, opacity: 0, depthWrite: true,
+    });
+    const puffs = 13;
+    for (let i = 0; i < puffs; i++) {
+      const m = new THREE.Mesh(geo, mat);
+      const ang = rnd() * 6.283, rad = (i === 0 ? 0 : 8 + rnd() * 15);
+      m.position.set(Math.cos(ang) * rad, (rnd() - 0.5) * 6.5, Math.sin(ang) * rad * 0.8);
+      const s = 9 + rnd() * 11 + (i === 0 ? 8 : 0);
+      m.scale.set(s * (1.25 + rnd() * 0.5), s * 0.55, s * (1.1 + rnd() * 0.5));
+      m.castShadow = false; m.receiveShadow = false;
+      grp.add(m);
+    }
+    grp.position.set(x, 98 + rnd() * 14, z);
+    grp.renderOrder = 2;
+    grp.userData = {
+      t: 0, life, flash: 0, dying: false, dieT: 0,
+      wx: (rnd() - 0.5) * 1.6, wz: (rnd() - 0.5) * 1.6,
+    };
+    fx.scene.add(grp);
+    fx.clouds.push(grp);
+    // auto-fade when the storm ends
+    const die = () => {
+      if (!grp.userData.dying) { grp.userData.dying = true; grp.userData.dieT = grp.userData.t; }
+    };
+    setTimeout(die, Math.max(1, life) * 1000);
+    return grp;
+  },
+  stormFlash(x: number, z: number, s = 1) {
+    let best: any = null, bd = 1e9;
+    for (const c of fx.clouds) {
+      const d = Math.hypot(c.position.x - x, c.position.z - z);
+      if (d < bd) { bd = d; best = c; }
+    }
+    if (best && bd < 120) best.userData.flash = Math.min(1, Math.max(best.userData.flash, s));
+    fx.screenFlash(0.16 * s);
   },
   addFire(x, y, z, piece = null, src = 'fire', opts: { managed?: boolean; life?: number } = {}) {
     const dedupXZ = opts.managed ? 0.6 : 2.0;
@@ -424,6 +511,7 @@ export const fx: any = {
     fx.dustP.clear(); fx.glowP.clear();
     fx.rings.forEach((r) => (r.visible = false)); fx.domes.forEach((r) => (r.visible = false));
     fx.bolts.forEach((b) => { b.visible = false; b.userData.life = 0; });
+    fx.clouds.forEach((c) => fx.scene.remove(c)); fx.clouds.length = 0;
     fx.clearDecals();
   },
   update(dt: number, camera: THREE.PerspectiveCamera, height: number) {
@@ -479,8 +567,25 @@ export const fx: any = {
       m.material.opacity = 0.7 * (1 - k) * (1 - k);
     }
     for (const b of fx.bolts) if (b.visible) {
-      b.userData.life -= dt; b.material.opacity = Math.max(0, b.userData.life / 0.18);
+      b.userData.life -= dt; b.material.opacity = Math.max(0, b.userData.life / 0.22);
       if (b.userData.life <= 0) b.visible = false;
+    }
+    for (let i = fx.clouds.length - 1; i >= 0; i--) {
+      const c = fx.clouds[i]; const u = c.userData;
+      u.t += dt;
+      const fadeIn = Math.min(1, u.t / 1.8);
+      const fadeOut = u.dying ? Math.max(0, 1 - (u.t - u.dieT) / 2.5) : 1;
+      const op = 0.94 * fadeIn * fadeOut;
+      c.children.forEach((m: any) => { m.material.opacity = op; });
+      if (u.flash > 0.001) {
+        u.flash = Math.max(0, u.flash - dt * 3.2);
+        const em = 0.10 + u.flash * 1.35;
+        c.children.forEach((m: any) => m.material.emissive.setScalar(em));
+        c.scale.setScalar(1 + u.flash * 0.045);
+      }
+      c.position.x += (u.wx || 0) * dt; c.position.z += (u.wz || 0) * dt;
+      c.rotation.y += dt * 0.018;
+      if (u.dying && u.t - u.dieT > 2.6) { fx.scene.remove(c); fx.clouds.splice(i, 1); }
     }
     // persistent fires (cap 24, matching STRUCT_CFG.MAX_EMITTERS) — follow moving pieces
     const fireInterval = fx.fires.length > 8 ? 0.06 * (fx.fires.length / 8) : 0.06;

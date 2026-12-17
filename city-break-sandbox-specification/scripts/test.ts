@@ -355,11 +355,28 @@ function stepFrames(n: number, dt = 1 / 60) {
     fullReset();
     ui.set({ settings: { ...ui.get().settings, feed: true } });
     wireFeed((x, z) => city.districtAt(x, z).name); // second call must be a no-op
+    // 1) deterministic: the exact label table the flattened handler maps through
+    const LABEL = Object.fromEntries(DISTRICTS.map((d: any) => [d.id, d.name]));
+    assert.equal(LABEL['old'], 'Old Quarter', 'flattened id "old" must map to "Old Quarter"');
+    // 2) composed-post invariants over 40 pushes: register is rnd()-picked per post
+    //    and only some building_down templates carry {D} (this assertion was
+    //    RNG-flaky before v6.7 — a shifted rnd() stream could pick an {D}-less
+    //    register and fail the old single-shot check).
     bus.emit('flattened', { district: 'old' });
     feed.update(1);
-    const posts = ui.get().posts;
-    assert.equal(posts.length, 1, 'duplicate wireFeed should not emit duplicate posts');
-    assert.ok(posts[0].text.includes('Old Quarter'), `expected "Old Quarter" in "${posts[0].text}"`);
+    const first = ui.get().posts;
+    assert.equal(first.length, 1, 'duplicate wireFeed should not emit duplicate posts');
+    const texts: string[] = [first[0].text];
+    for (let i = 0; i < 40; i++) {
+      bus.emit('flattened', { district: 'old' });
+      feed.update(1);
+      for (const p of ui.get().posts) if (!texts.includes(p.text)) texts.push(p.text);
+    }
+    for (const t of texts) {
+      assert.ok(!t.includes('{D}') && !t.includes('{B}'), `template leak in "${t}"`);
+      assert.ok(!/\bold\b/.test(t) || t.includes('Old Quarter'), `raw district id must never leak in "${t}"`);
+    }
+    assert.ok(texts.some((t) => t.includes('Old Quarter')), `expected a post naming "Old Quarter" in ${texts.length} distinct posts`);
 
     feed.clear();
     // Drain tokens with 3 bursts, verify 4th rapid burst is rate-limited
@@ -990,7 +1007,7 @@ function stepFrames(n: number, dt = 1 / 60) {
     resetGuardedSystems();
   });
 
-  await test('v5 M8: audio enforces anti-click laws & exposes mass voice, creak, quietAfter, spallPop', () => {
+  await test('v5 M8 (v6.7 sample engine): audio enforces anti-click laws, no synthesis, creak/quietAfter/spallPop', () => {
     const src = fs.readFileSync(new URL('../src/game/audio.ts', import.meta.url), 'utf8');
     assert.equal(/exponentialRampToValueAtTime\s*\(\s*0\s*,/.test(src), false, 'never exponentialRamp to 0');
     assert.equal(/gain\.setValueAtTime\s*\(\s*0\s*,/.test(src), false, 'never init gain ramp at hard 0');
@@ -998,7 +1015,10 @@ function stepFrames(n: number, dt = 1 / 60) {
     assert.equal(typeof audio.quietAfter, 'function');
     assert.equal(typeof audio.spallPop, 'function');
     assert.equal(typeof audio.dispose, 'function');
-    assert.ok(src.includes('massOsc') && src.includes('38 + 26 * norm'));
+    // v6.7 external-audio mandate: REAL samples replace the old oscillator synth
+    assert.ok(!/createOscillator/.test(src), 'no oscillator synthesis — event sound must come from the CC0 samples');
+    assert.ok(src.includes('SFX_DATA') && src.includes('_sfxKey'), 'engine must play the inlined sample registry');
+    assert.ok(src.includes('IMPACT_CAP') && src.includes('MAXV'), 'voice/impact budget laws must survive the overhaul');
   });
 
   // ---- Deep bug-fix regression tests ----
@@ -1539,7 +1559,12 @@ function stepFrames(n: number, dt = 1 / 60) {
     assert.ok(fx.dustP.alive >= 4, 'curtain must spawn dust particles');
 
     const audioSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/game/audio.ts'), 'utf8');
-    assert.ok(audioSrc.includes('impactTail') && audioSrc.includes('const tail = 1.8'), 'steel 1.8 s ring tail required');
+    // v6.7 sample engine: the steel 1.8 s ring tail law is carried by the REAL
+    // recordings (metal_big/metal_massive ring 2.1 s / 3.2 s) + verb send, not a synth.
+    assert.ok(audioSrc.includes('impactTail') && audioSrc.includes('metal_big'), 'steel impacts must play the recorded metal samples');
+    const { SFX_META } = await import('../src/game/sfxData');
+    assert.ok(SFX_META.metal_big.dur >= 1.8, `metal_big must ring >=1.8 s (got ${SFX_META.metal_big.dur})`);
+    assert.ok(SFX_META.metal_massive.dur >= 1.8, `metal_massive must ring >=1.8 s (got ${SFX_META.metal_massive.dur})`);
 
     const s1 = snapToShadowTexel(12.34, -45.67, 40, 1024);
     const step = 80 / 1024;
@@ -1862,6 +1887,119 @@ function stepFrames(n: number, dt = 1 / 60) {
     } finally {
       (STRUCT_CFG as any).MAX_AWAKE = saved;
     }
+  });
+
+  await test('v6.7 FX: bolt pool never drops a strike — 30 slots, oldest recycled under flood', () => {
+    assert.ok(fx.bolts.length === 30, 'pool must hold 30 ribbon bolts');
+    const A = { x: 12, y: 64, z: -8 }, B = { x: 16, y: 1, z: -4 };
+    for (let i = 0; i < 45; i++) fx.bolt(A, B, 0xbfd8ff);
+    const visible = fx.bolts.filter((b: any) => b.visible).length;
+    assert.ok(visible === 30, `all 30 slots must carry strikes (old silent-drop bug), got ${visible}`);
+    for (const b of fx.bolts as any[]) {
+      const pos = b.geometry.attributes.position.array;
+      let filled = 0;
+      for (let i = 1; i < pos.length; i += 3) if (pos[i] !== 0) filled++;
+      assert.ok(filled >= 20, 'recycled bolt geometry must be rewritten (ribbon populated)');
+      assert.ok(b.material.opacity > 0.9, 'live bolt must be at full opacity');
+    }
+  });
+
+  await test('v6.7 FX: Thunderstorm promise — visible storm cloud, strike flash, fade lifecycle', () => {
+    const before = fx.clouds.length;
+    const c = fx.stormCloud(40, -70, 22);
+    assert.ok(fx.clouds.length === before + 1, 'stormCloud must register in fx.clouds');
+    assert.ok(c.children.length >= 10, 'cloud must be a multi-puff mass');
+    const mat = c.children[0].material;
+    assert.ok(mat.opacity <= 0.01, 'cloud must fade in from invisible');
+    fx.stormFlash(40, -70, 1);
+    assert.ok(c.userData.flash > 0.9, 'a strike must light the cloud from within');
+    const cam = new THREE.PerspectiveCamera(50, 16 / 9, 0.6, 2600);
+    for (let i = 0; i < 20; i++) fx.update(0.1, cam, 800);
+    assert.ok(mat.opacity > 0.5, `cloud must be clearly visible after fade-in (got ${mat.opacity})`);
+    assert.ok(c.userData.flash < 0.4, 'internal flash must decay after the strike');
+    fx.reset();
+    assert.ok(fx.clouds.length === 0, 'reset must clear storm clouds');
+  });
+
+  await test('v6.7 AUDIO: external CC0 sample registry (sfx-kit) is inlined — zero runtime URLs', async () => {
+    const { SFX_DATA, SFX_META } = await import('../src/game/sfxData');
+    const keys = Object.keys(SFX_DATA);
+    assert.ok(keys.length === 45, `expected 45 imported sounds, got ${keys.length}`);
+    for (const k of keys) {
+      assert.ok(SFX_DATA[k].startsWith('data:audio/ogg;base64,'), `${k} must be an inlined OGG data-URL`);
+      assert.ok(SFX_DATA[k].length > 2000, `${k} must carry real audio bytes`);
+      assert.ok(SFX_META[k] && SFX_META[k].dur > 0.005, `${k} must have a real duration`);
+    }
+    for (const k of ['boom_strong', 'boom_medium', 'thunder_big', 'thunder_massive', 'impact_deep', 'impact_light_soft', 'metal_big', 'rumble_long', 'whoosh_fast', 'glass_touch', 'crackle', 'click']) {
+      assert.ok(SFX_DATA[k], `${k} must exist in the registry`);
+    }
+  });
+
+  await test('v6.7 AUDIO: engine plays SAMPLES (mock AudioContext) — layers, mass-grading, 8/s budget', async () => {
+    const started: any[] = [];
+    class MockParam { value = 0; setTargetAtTime() { } cancelScheduledValues() { } setValueAtTime() { } linearRampToValueAtTime() { } }
+    class MockNode { connections: any[] = []; connect(n: any) { this.connections.push(n); return n; } disconnect() { } }
+    class MockCtx {
+      sampleRate = 44100; currentTime = 0; state = 'running';
+      destination = new MockNode();
+      resume() { return Promise.resolve(); } close() { return Promise.resolve(); }
+      createGain() { const n: any = new MockNode(); n.gain = new MockParam(); return n; }
+      createDynamicsCompressor() { const n: any = new MockNode(); for (const k of ['threshold', 'knee', 'ratio', 'attack', 'release']) n[k] = new MockParam(); return n; }
+      createConvolver() { const n: any = new MockNode(); n.buffer = null; return n; }
+      createBiquadFilter() { const n: any = new MockNode(); n.type = 'lowpass'; n.frequency = new MockParam(); return n; }
+      createBuffer(ch: number, len: number, rate: number) { return { duration: len / rate, getChannelData: () => new Float32Array(len) }; }
+      createBufferSource() {
+        const n: any = new MockNode();
+        n.buffer = null; n.loop = false; n.playbackRate = new MockParam(); n.onended = null;
+        n.start = () => { started.push(n); }; n.stop = () => { };
+        return n;
+      }
+      createStereoPanner() { const n: any = new MockNode(); n.pan = new MockParam(); return n; }
+      async decodeAudioData(ab: ArrayBuffer) { return { duration: Math.max(0.01, ab.byteLength / 80000) }; }
+    }
+    (globalThis as any).AudioContext = MockCtx;
+    audio.dispose();
+    audio.init();
+    await audio.ready();
+    const keysPlayed = () => started.map((s) => s.buffer && s.buffer._sfxKey).filter(Boolean);
+
+    started.length = 0;
+    audio.explosion(2, 0);
+    let ks = keysPlayed();
+    assert.ok(ks.includes('slam_massive') && ks.includes('boom_strong'), `big explosion must layer slam+boom samples (got ${ks})`);
+    assert.ok(ks.includes('rumble_short'), 'explosion must carry a rumble tail sample');
+
+    started.length = 0;
+    audio.zap();
+    ks = keysPlayed();
+    assert.ok(ks.includes('thunder_big'), `lightning must play the real thunder sample (got ${ks})`);
+    assert.ok(ks.includes('zap'), 'lightning must layer electric interference');
+
+    started.length = 0;
+    audio.impactTail('concrete', 25000); audio.impactTail('concrete', 80); audio.impactTail('steel', 3000);
+    ks = keysPlayed();
+    assert.ok(ks.includes('impact_deep'), '25t concrete must play the deep impact sample');
+    assert.ok(ks.includes('impact_light_soft'), '80kg concrete must play the light impact sample');
+    assert.ok(ks.includes('metal_big'), 'steel must play the metal sample');
+
+    started.length = 0;
+    for (let i = 0; i < 12; i++) audio.impactTail('stone', 500);
+    assert.ok(started.length <= 8, `impact budget is 8/s per V6 6.17 (got ${started.length})`);
+
+    started.length = 0;
+    audio.gun('big'); audio.whoosh(0.4, 700, 0.5); audio.shatter(3);
+    ks = keysPlayed();
+    assert.ok(ks.includes('boom_soft') && ks.includes('drum_big'), 'cannon must layer boom+drum samples');
+    assert.ok(ks.includes('whoosh_fast'), 'short whoosh must pick the fast sample');
+    assert.ok(ks.includes('glass_touch'), 'shatter must play glass samples');
+
+    started.length = 0;
+    audio.slow(true);
+    audio.thump(0.5, 70);
+    assert.ok(started.some((s) => Math.abs(s.playbackRate.value - 0.72) < 0.02), 'slow-mo must scale sample playback rate');
+    audio.slow(false);
+    audio.dispose();
+    delete (globalThis as any).AudioContext;
   });
 
   console.log(`\nALL ${passed} TESTS PASSED`);
