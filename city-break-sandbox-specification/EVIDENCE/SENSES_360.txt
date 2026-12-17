@@ -1,0 +1,79 @@
+CITY BREAK v6.7 — THE SENSES UPDATE (360° game-quality pass)
+============================================================
+Date: 2026-12-17 (session arena/8fbbbf7f-my-ai-game)
+Scope per user: (a) storm clouds must appear when lightning/storm is used,
+(b) all visual effects present (esp. bolts during storms),
+(c) physics feel improved across the board,
+(d) sound rebuilt with EXTERNAL real sound assets (procedural audio rejected).
+
+1. ROOT-CAUSE FINDINGS (verified, not estimated)
+-----------------------------------------------
+- Storm cloud visual NEVER existed in any version: `git grep` at every shipped
+  commit found zero cloud mesh/geometry. config.ts:114 promised "A cloud that
+  throws lightning at conductive targets" — a documentation promise with no
+  implementation. `bus.emit('storm')` (disasters.ts) had no listener.
+- fx.bolt pool = 12 Line objects with silent drop:
+    `const l = fx.bolts.find(life<=0); if (!l) return;`
+  Storm chains consume ~1 bolt/hop (up to 13 hops/chain) + single strikes every
+  0.45-1.1 s → strikes silently vanished = "no lightning". CONFIRMED BUG.
+- audio.ts (324 lines) was 100% WebAudio oscillator/noise synthesis — the
+  implementation the user explicitly rejected.
+
+2. FIXES SHIPPED
+----------------
+- fx.stormCloud(x,z,life): 13-puff dark cumulus group (y≈98-112), fade-in 1.8 s,
+  drift + slow churn, per-strike internal flash (fx.stormFlash), fade-out 2.5 s,
+  tracked by u_storm, cleared by fx.reset().
+- fx.bolt(): crossed-ribbon geometry (2 strips x 14 points, DoubleSide,
+  additive) — visible from any angle; pool 12 -> 30; FULL POOL RECYCLES THE
+  OLDEST bolt (never drops a strike). Lifetime 0.22 s.
+- AUDIO: scripts/import_sfx.py imports 45 sounds from sfx-kit (CC0-1.0):
+  booms (hit soft/medium/strong + drop), cinematic slam/drum/thunder/metal,
+  impacts light->deep (mass-graded), bass rumbles, whooshes, glass/wood foley,
+  pops/crackle, UI clicks/tones, risers/fallers, splash. Mono 44.1 kHz OGG
+  Vorbis, peak -1 dBFS, 445 KB total, base64 inlined in src/game/sfxData.ts.
+  New audio.ts = sample mixer: layered playback (big explosion = slam_massive +
+  boom_strong + rumble tail; lightning = thunder_big + digital-interference +
+  sparkle), playbackRate variation (±7%, mass-graded pitch drop up to -24%),
+  stereo pan, convolution-verb send, sidechain duck, IMPACT_CAP 8/s (V6 6.17
+  kept), MAXV 24 voices kept, anti-click 8 ms attack ramp, slow-mo rate scaling,
+  sample-loop beds for rumble/collapse. createOscillator() is GONE (test-enforced).
+- Physics feel: boom() shakeAt mass proxy = clamp(radius/22, 0.5, 2);
+  explosion loudness = (power/130)*(0.75+radius/90); impacts mass-graded to
+  real samples through the engine. (blast/shockDynamic torque, ped knockback,
+  FIFO wake laws already correct from v6.6 — untouched.)
+
+3. TESTS (70 total, +4)
+-----------------------
+- v6.7 FX: bolt pool never drops a strike (flood 45 -> 30 visible, geometry
+  rewritten, full opacity).
+- v6.7 FX: storm cloud lifecycle (fade-in, strike flash, decay, fx.reset clears).
+- v6.7 AUDIO: registry inlined (45 keys, data: URLs, durations, no runtime URL).
+- v6.7 AUDIO: mock-AudioContext playback — layers verified by buffer tag
+  (slam_massive+boom_strong+rumble_short; thunder_big+zap; impact_deep vs
+  impact_light_soft at 25 t vs 80 kg; 8/s budget caps 12->8; cannon layers;
+  slow-mo 0.72 rate). Decoded 45/45 samples in Node.
+- Retargeted 2 synth-era whitebox tests to the sample engine (anti-click laws
+  kept; "no createOscillator" now enforced; steel 1.8 s ring-tail law carried by
+  the real recordings: metal_big 2.114 s, metal_massive 3.220 s).
+- Hardened the pre-existing RNG-flaky feed test (register pick varies by rnd()
+  stream; only some templates carry {D}) -> deterministic label-table check +
+  40-post invariant loop.
+
+4. FULL CHAIN (merged tree, 2026-12-17)
+---------------------------------------
+- typecheck: 0 errors
+- npm test: 70/70
+- physics_probe: 14/14
+- bench:v6: Q1 PASS 24.94x, Q2 PASS (CPU), Q5 PASS 0/17,089, G1-G5 PASS;
+  G6 GPU + G7 human OPEN (P5: not measured here)
+- sim PASS (2.19 ms settle avg), sim:all PASS (1146 dyn max), sim:resets x5 PASS
+  (avg 682.6 ms)
+- npm run build + VERIFY_BUNDLE PASS (20 SERVES markers, boot smoke reached
+  canvas). Bundle 6,321.55 kB (was 5,714 kB; +607 kB = 45 inlined OGG samples).
+
+5. HONESTY (P5)
+---------------
+Measured only: the numbers above. NOT measured here: audible quality (human),
+storm-cloud appearance in a real browser (GPU), G6 GPU frame budget. The
+boot-smoke gate validates bundling/boot only, not pixels or sound.

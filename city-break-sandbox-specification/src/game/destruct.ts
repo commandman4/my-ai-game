@@ -299,8 +299,9 @@ export function boom(x: number, y: number, z: number, radius: number, power: num
   fx.dust(x, Math.max(0.4, Math.min(y, 2.0)), z, dust, Math.min(26, 6 + radius * 0.45), radius * 0.42, radius * 0.85, 0.25);
   fx.flash(x, y, z, 3 * Math.pow(radius * 0.9, 2));
   fx.sparks(x, y, z, 14, radius * 1.2);
-  fx.shakeAt(x, y, z, power);
-  if (!o.quiet) audio.explosion(Math.min(10, power / 90), 0);
+  // v6.7 feel: camera shake scales with blast size (mass proxy = radius/22)
+  fx.shakeAt(x, y, z, power, clamp(radius / 22, 0.5, 2));
+  if (!o.quiet) audio.explosion(clamp((power / 130) * (0.75 + radius / 90), 0.25, 10), 0);
   G.lastBlast = { x, y, z, power, t: G.time };
   if (y < 6 && !o.noMark) {
     if (radius < 20) fx.decal(x, z, radius * 0.4);

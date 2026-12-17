@@ -53,7 +53,7 @@ function heapMB(): number {
   const q1 = evaluateMassGateQ1(proving);
 
   log('======================================================================');
-  log('CITY BREAK v6.6 — THE PHYSICS FIX PASS | PART IX & XIV EVIDENCE REPORT');
+  log('CITY BREAK v6.7 — THE SENSES UPDATE | PART IX & XIV EVIDENCE REPORT');
   log('======================================================================');
   log(`Date UTC:       ${new Date().toISOString()}`);
   log(`Runtime:        Node ${process.version} (headless CPU + Rapier WASM — NO WebGL2 GPU)`);

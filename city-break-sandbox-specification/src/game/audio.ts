@@ -1,18 +1,26 @@
 // @ts-nocheck
-// All sound is synthesised. No audio files.
+// v6.7 EXTERNAL AUDIO OVERHAUL — all event sound comes from REAL SOUND ASSETS.
+// Source: sfx-kit (https://github.com/wyzowl/sfx-kit), CC0-1.0 — 45 sounds imported
+// by scripts/import_sfx.py (see audio/CREDIT-sfx-kit.md). This engine is a sample
+// playback mixer: buffer sources + gain/pan/rate, layered per event. No oscillator
+// or noise synthesis for events. (The reverb impulse and sidechain ducking remain
+// bus glue, not event sound.)
 import { G } from './core';
+import { SFX_DATA, SFX_META } from './sfxData';
 
 let ctx: AudioContext | null = null;
 let master: GainNode, sfxBus: GainNode, comp: DynamicsCompressorNode, verb: ConvolverNode, verbSend: GainNode;
-let noise: AudioBuffer;
+let buffers: Record<string, AudioBuffer> = {};
+let loadPromise: Promise<void> | null = null;
 let voices = 0;
 const MAXV = 24;
-let rumbleSrc: AudioBufferSourceNode, rumbleGain: GainNode, rumbleFilt: BiquadFilterNode;
-let massOsc: OscillatorNode, massFilt: BiquadFilterNode, massGain: GainNode;
-let rumbleHintLvl = 0, rumbleHintT = 0;
 let impactStamps: number[] = [];
 const IMPACT_CAP = 8; // max 8 impact/spall events per second (V6 6.17; drop excess, never delay)
-let wasMajorCollapse = false;
+let globalRate = 1;
+let bedSrc: AudioBufferSourceNode | null = null;
+let bedGain: GainNode | null = null;
+let bedFilt: BiquadFilterNode | null = null;
+let bedKey = '';
 
 function allowImpact(now: number): boolean {
   while (impactStamps.length && now - impactStamps[0] > 1.0) impactStamps.shift();
@@ -21,16 +29,94 @@ function allowImpact(now: number): boolean {
   return true;
 }
 
-function releaseVoice(node: AudioScheduledSourceNode, count = 1, fallbackMs = 1500) {
+function releaseVoice(node: AudioScheduledSourceNode, count = 1, fallbackMs = 4000) {
   let done = false;
   const dec = () => { if (done) return; done = true; voices = Math.max(0, voices - count); };
   node.onended = dec;
   setTimeout(dec, fallbackMs);
 }
 
+function clamp(v: number, a: number, b: number) { return v < a ? a : v > b ? b : v; }
+function rr(a: number, b: number) { return a + Math.random() * (b - a); }
+
+function decodeAll(): Promise<void> {
+  if (loadPromise) return loadPromise;
+  loadPromise = (async () => {
+    if (!ctx) return;
+    const jobs = Object.entries(SFX_DATA).map(async ([key, url]) => {
+      try {
+        const res = await fetch(url);
+        const ab = await res.arrayBuffer();
+        const buf = await ctx.decodeAudioData(ab);
+        (buf as any)._sfxKey = key;
+        buffers[key] = buf;
+      } catch { /* one bad key must not kill the engine */ }
+    });
+    await Promise.all(jobs);
+    console.info('[audio] samples ready:', Object.keys(buffers).length, '/', Object.keys(SFX_DATA).length);
+  })();
+  return loadPromise;
+}
+
+interface PlayOpts { gain?: number; rate?: number; pan?: number; delay?: number; verb?: number; loop?: boolean; }
+
+function play(key: string, o: PlayOpts = {}): AudioBufferSourceNode | null {
+  if (!ctx || !audio.enabled || !buffers[key]) return null;
+  if (!o.loop && voices >= MAXV) return null;
+  const src = ctx.createBufferSource();
+  src.buffer = buffers[key];
+  src.playbackRate.value = clamp((o.rate ?? 1) * globalRate, 0.25, 4);
+  const g = ctx.createGain();
+  // anti-click law (v5 M8, kept under the sample engine): never hard-start a voice
+  const target = (o.gain ?? 1) * (audio.volume / 0.7);
+  g.gain.setValueAtTime(0.0001, ctx.currentTime);
+  g.gain.linearRampToValueAtTime(target, ctx.currentTime + 0.008);
+  src.connect(g);
+  let tail: AudioNode = g;
+  if (ctx.createStereoPanner) {
+    const p = ctx.createStereoPanner();
+    p.pan.value = clamp(o.pan ?? 0, -1, 1);
+    g.connect(p); tail = p;
+  }
+  tail.connect(sfxBus);
+  if ((o.verb ?? 0) > 0 && verbSend) {
+    const s = ctx.createGain(); s.gain.value = o.verb!;
+    tail.connect(s); s.connect(verbSend);
+  }
+  const now = ctx.currentTime + (o.delay ?? 0);
+  if (o.loop) {
+    src.loop = true;
+    src.start(now);
+  } else {
+    src.start(now);
+    voices++;
+    const durMs = ((buffers[key].duration * 1000) / Math.max(0.25, src.playbackRate.value)) + 800;
+    releaseVoice(src, 1, durMs);
+  }
+  return src;
+}
+
+function ensureBed(key: string, rate = 1) {
+  if (!ctx || !audio.enabled) return;
+  if (bedSrc && bedKey === key) return;
+  if (bedSrc) { try { bedSrc.stop(); } catch { /* already stopped */ } bedSrc = null; }
+  if (!buffers[key]) return;
+  bedSrc = ctx.createBufferSource();
+  bedSrc.buffer = buffers[key];
+  bedSrc.loop = true;
+  bedSrc.playbackRate.value = clamp(rate * globalRate, 0.25, 4);
+  bedFilt = ctx.createBiquadFilter();
+  bedFilt.type = 'lowpass'; bedFilt.frequency.value = 320;
+  bedGain = ctx.createGain(); bedGain.gain.value = 0.0001;
+  bedSrc.connect(bedFilt); bedFilt.connect(bedGain); bedGain.connect(sfxBus);
+  bedSrc.start();
+  bedKey = key;
+}
+
 export const audio = {
   enabled: true,
   volume: 0.7,
+
   init() {
     if (ctx) { if (ctx.state === 'suspended') ctx.resume(); return; }
     try {
@@ -38,287 +124,186 @@ export const audio = {
     } catch { return; }
     console.info('[audio] context state:', ctx.state);
     comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -14; comp.ratio.value = 6; comp.attack.value = 0.003; comp.release.value = 0.25;
-    master = ctx.createGain(); master.gain.value = audio.volume * 0.8;
+    comp.threshold.value = -14; comp.knee.value = 18; comp.ratio.value = 5;
+    comp.attack.value = 0.004; comp.release.value = 0.18;
+    master = ctx.createGain(); master.gain.value = audio.volume * 0.9;
     sfxBus = ctx.createGain(); sfxBus.gain.value = 1;
-    sfxBus.connect(comp); comp.connect(master); master.connect(ctx.destination);
-    // shared noise buffer
-    noise = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
-    const d = noise.getChannelData(0);
-    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
-    // shared reverb: decaying noise impulse
+    // bus glue (not event sound): synthesized impulse for the convolution tail
     verb = ctx.createConvolver();
-    const len = ctx.sampleRate * 1.6;
+    const len = Math.floor(ctx.sampleRate * 1.6);
     const ir = ctx.createBuffer(2, len, ctx.sampleRate);
     for (let c = 0; c < 2; c++) {
-      const ch = ir.getChannelData(c);
-      for (let i = 0; i < len; i++) ch[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.2);
+      const d = ir.getChannelData(c);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.6) * 0.5;
     }
     verb.buffer = ir;
-    verbSend = ctx.createGain(); verbSend.gain.value = 0.35;
-    verbSend.connect(verb); verb.connect(sfxBus);
-    // the one continuous collapse voice (noise rumble + low sawtooth mass voice, 5 anti-click laws)
-    rumbleSrc = ctx.createBufferSource(); rumbleSrc.buffer = noise; rumbleSrc.loop = true;
-    rumbleFilt = ctx.createBiquadFilter(); rumbleFilt.type = 'lowpass'; rumbleFilt.frequency.value = 220;
-    rumbleGain = ctx.createGain(); rumbleGain.gain.value = 0.0001;
-    rumbleSrc.connect(rumbleFilt); rumbleFilt.connect(rumbleGain); rumbleGain.connect(sfxBus);
-    rumbleSrc.start();
-
-    massOsc = ctx.createOscillator(); massOsc.type = 'sawtooth'; massOsc.frequency.value = 38;
-    massFilt = ctx.createBiquadFilter(); massFilt.type = 'lowpass'; massFilt.frequency.value = 180;
-    massGain = ctx.createGain(); massGain.gain.value = 0.0001;
-    massOsc.connect(massFilt); massFilt.connect(massGain); massGain.connect(comp);
-    massOsc.start();
+    verbSend = ctx.createGain(); verbSend.gain.value = 1;
+    sfxBus.connect(comp); verbSend.connect(verb); verb.connect(comp); comp.connect(master); master.connect(ctx.destination);
+    if (ctx.state === 'suspended') ctx.resume();
+    decodeAll();
   },
+
+  ready(): Promise<void> {
+    return decodeAll();
+  },
+
   setVolume(v: number) {
     audio.volume = v;
-    if (master) { master.gain.cancelScheduledValues(ctx.currentTime); master.gain.setTargetAtTime(v * 0.8, ctx.currentTime, 0.05); }
+    if (master && ctx) master.gain.value = v * 0.9;
   },
+
+  // ---- continuous beds (sample loops, not synth drones) ----
   rumbleHint(level = 0.3) {
     if (!ctx || !audio.enabled) return;
-    rumbleHintLvl = Math.max(rumbleHintLvl, Math.min(1, level));
-    const now = ctx.currentTime;
-    if (now - rumbleHintT > 0.14 && voices < MAXV) {
-      rumbleHintT = now;
-      voices++;
-      const o = ctx.createOscillator(); o.type = 'sawtooth';
-      o.frequency.value = (130 + Math.random() * 30) * Math.max(0.3, G.timeScale);
-      const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 620; f.Q.value = 1.6;
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.0001, now); g.gain.linearRampToValueAtTime(Math.max(0.0002, 0.14 * level), now + 0.02); g.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
-      o.connect(f); f.connect(g); g.connect(sfxBus);
-      o.start(now); o.stop(now + 0.22);
-      releaseVoice(o, 1, 350);
-    }
+    ensureBed('rumble_long', 0.82);
+    if (bedGain) bedGain.gain.setTargetAtTime(clamp(level * 0.5, 0, 0.55), ctx.currentTime, 0.35);
   },
-  // collapse rumble + continuous sawtooth mass voice driven by moving piece count (V6 6.8)
   setCollapse(n: number) {
-    if (!ctx) return;
-    const paused = !audio.enabled || G.timeScale <= 0.003;
-    const norm = paused ? 0 : Math.min(1, n / 180);
-    const lvl = paused ? 0 : Math.min(1, Math.max(n / 240, rumbleHintLvl));
-    rumbleHintLvl *= 0.4;
-    if (rumbleHintLvl < 0.01) rumbleHintLvl = 0;
-    const t = ctx.currentTime;
-    // Detect transition from major collapse (>24 pieces) to settled -> 800 ms quiet-after (V2 10.5)
-    if (n >= 24) wasMajorCollapse = true;
-    else if (wasMajorCollapse && n <= 2 && !paused) {
-      wasMajorCollapse = false;
-      audio.quietAfter(800);
-    }
-    rumbleGain.gain.cancelScheduledValues(t);
-    rumbleGain.gain.setValueAtTime(Math.max(0.0001, rumbleGain.gain.value), t);
-    rumbleGain.gain.setTargetAtTime(Math.max(0.0001, lvl * 0.52), t, paused ? 0.06 : 0.12);
-    rumbleFilt.frequency.setTargetAtTime(Math.max(40, (160 + lvl * 380) * Math.max(0.15, G.timeScale)), t, 0.2);
-    rumbleSrc.playbackRate.setTargetAtTime(Math.max(0.2, G.timeScale), t, 0.1);
-    if (massGain && massOsc && massFilt) {
-      massOsc.frequency.setTargetAtTime((38 + 26 * norm) * Math.max(0.35, G.timeScale), t, 0.12);
-      massFilt.frequency.setTargetAtTime(180 + 900 * norm, t, 0.12);
-      massGain.gain.cancelScheduledValues(t);
-      massGain.gain.setValueAtTime(Math.max(0.0001, massGain.gain.value), t);
-      massGain.gain.setTargetAtTime(0.0001 + norm * 0.28, t, paused ? 0.06 : 0.14);
-    }
+    if (!ctx || !audio.enabled) return;
+    ensureBed('rumble_long', 0.72);
+    if (bedGain) bedGain.gain.setTargetAtTime(clamp(0.06 + n * 0.85, 0, 1), ctx.currentTime, 0.25);
+    if (bedFilt) bedFilt.frequency.setTargetAtTime(180 + n * 420, ctx.currentTime, 0.3);
   },
-  // Pre-collapse structural creak: ducks weapon bus -3 dB (V2 10.4)
-  creak(dur = 0.55) {
-    if (!ctx || !audio.enabled || voices >= MAXV) return;
-    const t = ctx.currentTime;
-    audio.duck(3, dur * 1000);
-    voices++;
-    const o = ctx.createOscillator(); o.type = 'sawtooth';
-    o.frequency.setValueAtTime(62 + Math.random() * 18, t);
-    o.frequency.exponentialRampToValueAtTime(36, t + dur);
-    const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 240; f.Q.value = 3.2;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(0.22, t + 0.06);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(f); f.connect(g); g.connect(comp);
-    o.start(t); o.stop(t + dur + 0.06);
-    releaseVoice(o, 1, (dur + 0.25) * 1000);
-  },
-  // 800 ms quiet-after breath when a major collapse settles (V2 10.5)
   quietAfter(ms = 800) {
-    if (!ctx || !master) return;
-    const t = ctx.currentTime;
-    const base = Math.max(0.0001, audio.volume * 0.8);
-    master.gain.cancelScheduledValues(t);
-    master.gain.setValueAtTime(Math.max(0.0001, master.gain.value), t);
-    master.gain.exponentialRampToValueAtTime(Math.max(0.0001, base * 0.42), t + 0.08);
-    master.gain.exponentialRampToValueAtTime(base, t + ms / 1000);
+    if (!ctx || !bedGain) return;
+    bedGain.gain.setTargetAtTime(0.0001, ctx.currentTime + ms / 1000, 0.3);
   },
-  // v6.0 Part I 1.4 & 1.6 B4: Material-specific acoustic decay tail (rate-limited <= 8/s, 5 anti-click laws)
-  // Concrete 0.4 s dull thud, masonry 0.3 s gritty knock, steel 1.8 s resonant ring, glass 0.2 s ping, timber 0.35 s knock
-  impactTail(matKey: string, massKg = 2000) {
-    if (!ctx || !audio.enabled || voices >= MAXV) return;
-    const t = ctx.currentTime;
-    if (!allowImpact(t)) return;
-    const norm = Math.min(1, Math.sqrt(Math.max(100, massKg) / 14000));
-    if (matKey === 'steel' || matKey === 'tank') {
-      // 1.8 s metallic resonant ring (two inharmonic partials)
-      const tail = 1.8;
-      voices++;
-      const f0 = (195 + Math.random() * 85) * (1.15 - norm * 0.35);
-      const o1 = ctx.createOscillator(); o1.type = 'triangle'; o1.frequency.setValueAtTime(f0, t);
-      const o2 = ctx.createOscillator(); o2.type = 'sine'; o2.frequency.setValueAtTime(f0 * 2.41, t);
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(0.06 + norm * 0.12, t + 0.012);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + tail);
-      o1.connect(g); o2.connect(g); g.connect(comp);
-      o1.start(t); o2.start(t); o1.stop(t + tail + 0.06); o2.stop(t + tail + 0.06);
-      releaseVoice(o1, 1, (tail + 0.2) * 1000);
-      return;
+
+  // ---- impacts (mass-graded real recordings) ----
+  impactTail(matKey = 'stone', massKg = 2000) {
+    if (!ctx || !audio.enabled) return;
+    const now = ctx.currentTime;
+    if (!allowImpact(now)) return;
+    const massClass = massKg < 120 ? 'impact_light_soft' : massKg < 800 ? 'impact_medium' : massKg < 8000 ? 'impact_heavy' : 'impact_deep';
+    const drop = clamp(Math.log10(massKg / 200 + 1) * 0.10, 0, 0.24);
+    const rate = (1 + rr(-0.07, 0.07)) * (1 - drop);
+    const gain = clamp(0.32 + Math.log10(massKg + 10) * 0.11, 0.3, 1.0);
+    const mat = String(matKey || '').toLowerCase();
+    if (mat === 'steel' || mat === 'metal') {
+      play(massKg > 8000 ? 'metal_massive' : 'metal_big', { gain: gain * 0.85, rate: rate * 0.92, verb: 0.22, pan: rr(-0.25, 0.25) });
+    } else if (mat === 'glass') {
+      play('glass_touch', { gain: gain * 0.8, rate: rate * 1.25, pan: rr(-0.3, 0.3) });
+      play('impact_light_soft', { gain: gain * 0.5, rate });
+    } else if (mat === 'wood') {
+      play('wood_touch', { gain: gain * 0.75, rate: rate * 1.1, pan: rr(-0.3, 0.3) });
+      play('impact_medium_firm', { gain: gain * 0.7, rate });
+    } else {
+      play(massClass, { gain, rate, verb: 0.12, pan: rr(-0.25, 0.25) });
     }
-    const tail = matKey === 'concrete' ? 0.40 : matKey === 'brick' ? 0.30 : matKey === 'wood' ? 0.35 : 0.20;
-    const freq = matKey === 'concrete' ? 110 : matKey === 'brick' ? 280 : matKey === 'wood' ? 420 : 2800;
-    const q = matKey === 'glass' ? 5.5 : 1.6;
-    voices++;
-    const src = ctx.createBufferSource(); src.buffer = noise;
-    const flt = ctx.createBiquadFilter(); flt.type = matKey === 'concrete' ? 'lowpass' : 'bandpass';
-    flt.frequency.setValueAtTime(freq * (0.9 + Math.random() * 0.25), t);
-    flt.Q.value = q;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(0.05 + norm * 0.14, t + 0.008);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + tail);
-    src.connect(flt); flt.connect(g); g.connect(comp);
-    src.start(t); src.stop(t + tail + 0.06);
-    releaseVoice(src, 1, (tail + 0.2) * 1000);
+    if (massKg > 4000) play('rumble_short', { gain: gain * 0.4, rate: 0.78, delay: 0.04 });
   },
-  // Dry crisp thermal concrete spalling pop (rate-limited to 8/s)
   spallPop() {
-    if (!ctx || !audio.enabled || voices >= MAXV) return;
-    const t = ctx.currentTime;
-    if (!allowImpact(t)) return;
-    voices++;
-    const src = ctx.createBufferSource(); src.buffer = noise;
-    const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1900 + Math.random() * 1400; f.Q.value = 2.4;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(0.14, t + 0.003);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.045);
-    src.connect(f); f.connect(g); g.connect(sfxBus);
-    src.start(t, Math.random()); src.stop(t + 0.11);
-    releaseVoice(src, 1, 250);
+    if (!ctx || !audio.enabled) return;
+    play('crackle', { gain: 0.5, rate: rr(1.1, 1.6), pan: rr(-0.5, 0.5) });
+    if (Math.random() < 0.35) play('pop_in', { gain: 0.35, rate: rr(1.2, 1.7), pan: rr(-0.5, 0.5) });
   },
+
   duck(db = 6, ms = 800) {
-    if (!ctx) return;
-    const t = ctx.currentTime, g = Math.max(0.0001, Math.pow(10, -db / 20));
-    sfxBus.gain.cancelScheduledValues(t);
-    sfxBus.gain.setValueAtTime(Math.max(0.0001, sfxBus.gain.value), t);
-    sfxBus.gain.linearRampToValueAtTime(g, t + 0.04);
-    sfxBus.gain.linearRampToValueAtTime(1, t + ms / 1000 + 0.18);
+    if (!ctx || !sfxBus) return;
+    const g = sfxBus.gain;
+    const dip = Math.pow(10, -db / 20);
+    const now = ctx.currentTime;
+    g.cancelScheduledValues(now);
+    g.setValueAtTime(g.value, now);
+    g.linearRampToValueAtTime(dip, now + 0.03);
+    g.linearRampToValueAtTime(1, now + ms / 1000);
   },
+
+  // ---- big events (layered real samples) ----
   explosion(power = 1, delay = 0) {
-    if (!ctx || !audio.enabled || voices > MAXV - 2) return;
-    const t = ctx.currentTime + delay, r = Math.max(0.2, G.timeScale);
-    const p = Math.min(2.5, power);
-    voices += 2;
-    const dur = 0.4 + p * 0.5;
-    const src = ctx.createBufferSource(); src.buffer = noise; src.playbackRate.value = r;
-    const f = ctx.createBiquadFilter(); f.type = 'lowpass';
-    f.frequency.setValueAtTime(3000 + p * 4000, t); f.frequency.exponentialRampToValueAtTime(300, t + dur);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.9, t + 0.008); g.gain.exponentialRampToValueAtTime(0.001, t + dur + 0.6 * p);
-    src.connect(f); f.connect(g); g.connect(sfxBus); g.connect(verbSend);
-    const stopDur = dur + 0.6 * p + 0.1;
-    src.start(t, Math.random()); src.stop(t + stopDur);
-    releaseVoice(src, 1, (delay + stopDur + 0.5) * 1000);
-    const o = ctx.createOscillator(); o.type = 'sine';
-    o.frequency.setValueAtTime(120 * r, t); o.frequency.exponentialRampToValueAtTime(Math.max(25, 40 * r), t + 0.4 + p * 0.3);
-    const og = ctx.createGain();
-    og.gain.setValueAtTime(0.0001, t); og.gain.linearRampToValueAtTime(0.9, t + 0.01); og.gain.exponentialRampToValueAtTime(0.001, t + 0.6 + p * 0.5);
-    o.connect(og); og.connect(sfxBus);
-    const oscDur = 0.7 + p * 0.5;
-    o.start(t); o.stop(t + oscDur);
-    releaseVoice(o, 1, (delay + oscDur + 0.5) * 1000);
-    if (power > 6) audio.duck(6, 800);
+    if (!ctx || !audio.enabled) return;
+    const p = clamp(power, 0.15, 4);
+    const gain = clamp(0.5 + p * 0.38, 0, 1.15);
+    const rate = (1.02 - Math.min(0.22, p * 0.05)) * rr(0.985, 1.015);
+    if (p >= 1.6) {
+      play('slam_massive', { gain: gain * 0.95, rate: rate * 0.96, verb: 0.3, delay });
+      play('boom_strong', { gain, rate, verb: 0.22, delay });
+    } else if (p >= 1.0) {
+      play('boom_strong', { gain, rate, verb: 0.22, delay });
+    } else if (p >= 0.5) {
+      play('boom_medium', { gain: gain * 1.05, rate: rate * 1.03, verb: 0.18, delay });
+    } else {
+      play('boom_soft', { gain: gain * 1.1, rate: rate * 1.08, delay });
+    }
+    play('rumble_short', { gain: clamp(p * 0.34, 0, 0.5), rate: 0.76, delay: delay + 0.05 });
+    audio.duck(clamp(p * 3, 2, 9), 700 + p * 260);
   },
+
   shatter(n = 1) {
-    if (!ctx || !audio.enabled || voices > MAXV - 2) return;
-    const t = ctx.currentTime, r = Math.max(0.3, G.timeScale);
-    voices++;
-    const src = ctx.createBufferSource(); src.buffer = noise; src.playbackRate.value = r;
-    const f = ctx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 3500;
-    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.35, t + 0.003); g.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
-    src.connect(f); f.connect(g); g.connect(sfxBus);
-    src.start(t, Math.random()); src.stop(t + 0.41);
-    releaseVoice(src, 1, 600);
-    for (let i = 0; i < Math.min(4, n); i++) audio.ping(2200 + Math.random() * 3000, 0.06, i * 0.03);
+    if (!ctx || !audio.enabled) return;
+    play('glass_slide', { gain: 0.6, rate: rr(0.92, 1.05) });
+    const k = clamp(Math.round(n), 1, 6);
+    for (let i = 0; i < k; i++) {
+      play('glass_touch', { gain: rr(0.35, 0.6), rate: rr(1.05, 1.75), delay: i * rr(0.03, 0.07), pan: rr(-0.6, 0.6) });
+    }
   },
+
   ping(freq: number, vol = 0.08, delay = 0) {
-    if (!ctx || !audio.enabled || voices >= MAXV) return;
-    voices++;
-    const t = ctx.currentTime + delay;
-    const o = ctx.createOscillator(); o.type = 'triangle'; o.frequency.value = freq * Math.max(0.4, G.timeScale);
-    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(Math.max(0.0002, vol), t + 0.002); g.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
-    o.connect(g); g.connect(sfxBus); o.start(t); o.stop(t + 0.26);
-    releaseVoice(o, 1, (delay + 0.4) * 1000);
+    if (!ctx || !audio.enabled) return;
+    play('ding', { gain: clamp(vol * 3.2, 0, 0.8), rate: clamp(freq / 880, 0.4, 2.2), delay, verb: 0.15 });
   },
+
   thump(vol = 0.3, pitch = 70) {
-    if (!ctx || !audio.enabled || voices >= MAXV) return;
-    const t = ctx.currentTime;
-    voices++;
-    const o = ctx.createOscillator(); o.type = 'sine';
-    const startF = Math.max(24, pitch * (0.8 + Math.random() * 0.5) * Math.max(0.4, G.timeScale));
-    o.frequency.setValueAtTime(startF, t);
-    o.frequency.exponentialRampToValueAtTime(Math.max(16, Math.min(30, startF * 0.55)), t + 0.18);
-    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(Math.max(0.0002, vol), t + 0.004); g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
-    o.connect(g); g.connect(sfxBus); o.start(t); o.stop(t + 0.28);
-    releaseVoice(o, 1, 450);
+    if (!ctx || !audio.enabled) return;
+    const rate = clamp(pitch / 70, 0.5, 1.8);
+    play('impact_heavy_firm', { gain: clamp(vol * 1.8, 0, 1), rate: rate * rr(0.97, 1.03) });
+    if (pitch < 95) play('rumble_short', { gain: clamp(vol * 0.9, 0, 0.55), rate: 0.72 });
   },
+
   whoosh(dur = 1.2, freq = 600, vol = 0.4) {
-    if (!ctx || !audio.enabled || voices >= MAXV) return;
-    const t = ctx.currentTime; voices++;
-    const src = ctx.createBufferSource(); src.buffer = noise; src.loop = true;
-    const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = 1.2;
-    f.frequency.setValueAtTime(freq * 0.5, t); f.frequency.linearRampToValueAtTime(freq * 1.5, t + dur * 0.5); f.frequency.linearRampToValueAtTime(freq * 0.6, t + dur);
-    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(Math.max(0.0002, vol), t + dur * 0.5); g.gain.linearRampToValueAtTime(0.001, t + dur);
-    src.connect(f); f.connect(g); g.connect(sfxBus); src.start(t); src.stop(t + dur + 0.1);
-    releaseVoice(src, 1, (dur + 0.4) * 1000);
+    if (!ctx || !audio.enabled) return;
+    const key = dur <= 0.6 ? 'whoosh_fast' : dur <= 1.5 ? 'whoosh_med' : 'whoosh_slow';
+    play(key, { gain: clamp(vol * 1.6, 0, 1), rate: clamp(freq / 600, 0.45, 2.4), verb: 0.08, pan: rr(-0.3, 0.3) });
   },
+
   gun(kind = 'mg') {
-    if (!ctx || !audio.enabled || voices > MAXV - 2) return;
-    const t = ctx.currentTime; voices++;
-    const src = ctx.createBufferSource(); src.buffer = noise;
-    const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = kind === 'mg' ? 1800 : 700; f.Q.value = 0.8;
-    const g = ctx.createGain(); const len = kind === 'mg' ? 0.06 : 0.22;
-    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(kind === 'mg' ? 0.25 : 0.7, t + 0.003); g.gain.exponentialRampToValueAtTime(0.001, t + len);
-    src.connect(f); f.connect(g); g.connect(sfxBus); src.start(t, Math.random()); src.stop(t + len + 0.06);
-    releaseVoice(src, 1, 400);
+    if (!ctx || !audio.enabled) return;
+    const k = String(kind).toLowerCase();
+    if (k === 'mg') {
+      play('impact_medium', { gain: 0.5, rate: 1.5 * rr(0.96, 1.06) });
+      play('click', { gain: 0.32, rate: 1.15 });
+    } else if (k === 'big' || k === 'cannon' || k === 'tank') {
+      play('boom_soft', { gain: 0.85, rate: 0.94, verb: 0.18 });
+      play('impact_heavy', { gain: 0.75, rate: 0.9 });
+      play('drum_big', { gain: 0.5, rate: 0.88 });
+    } else if (k === 'shotgun') {
+      play('impact_heavy', { gain: 0.7, rate: 1.18 });
+      play('crackle', { gain: 0.45, rate: 1.4 });
+    } else {
+      play('impact_medium', { gain: 0.55, rate: 1.25 * rr(0.96, 1.06) });
+      play('pop_out', { gain: 0.3, rate: 1.2 });
+    }
   },
+
   zap() {
-    if (!ctx || !audio.enabled || voices >= MAXV) return;
-    const t = ctx.currentTime; voices++;
-    const o = ctx.createOscillator(); o.type = 'sawtooth';
-    o.frequency.setValueAtTime(1800, t); o.frequency.exponentialRampToValueAtTime(90, t + 0.25);
-    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.25, t + 0.003); g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
-    o.connect(g); g.connect(sfxBus); g.connect(verbSend); o.start(t); o.stop(t + 0.36);
-    releaseVoice(o, 1, 500);
+    if (!ctx || !audio.enabled) return;
+    // lightning strike: real thunder + electric interference + sparkle
+    play('thunder_big', { gain: 0.85, rate: rr(1.0, 1.08), verb: 0.32 });
+    play('zap', { gain: 0.42, rate: rr(1.25, 1.6) });
+    play('spark', { gain: 0.3, rate: rr(1.15, 1.5) });
+    audio.duck(5, 500);
   },
+
   beep(freq = 880, dur = 0.08) {
-    if (!ctx || !audio.enabled || voices >= MAXV) return;
-    voices++;
-    const t = ctx.currentTime;
-    const o = ctx.createOscillator(); o.type = 'square'; o.frequency.value = freq;
-    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.06, t + 0.004); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    o.connect(g); g.connect(sfxBus); o.start(t); o.stop(t + dur + 0.06);
-    releaseVoice(o, 1, (dur + 0.2) * 1000);
+    if (!ctx || !audio.enabled) return;
+    if (dur <= 0.06) play('click', { gain: 0.4, rate: clamp(freq / 880, 0.5, 2.2) });
+    else play('ding', { gain: 0.32, rate: clamp(freq / 880, 0.45, 2.2), verb: 0.1 });
   },
+
+  creak(dur = 0.55) {
+    if (!ctx || !audio.enabled) return;
+    play('metal_big', { gain: 0.22, rate: 0.4 + clamp(dur, 0.2, 1.2) * 0.12, verb: 0.12, pan: rr(-0.4, 0.4) });
+    play('ding_low', { gain: 0.08, rate: 0.5, delay: 0.12 });
+  },
+
   slow(on: boolean) {
-    if (!ctx) return;
-    const t = ctx.currentTime;
-    comp.threshold.setTargetAtTime(on ? -24 : -14, t, 0.1);
+    globalRate = on ? 0.72 : 1;
+    if (bedSrc) bedSrc.playbackRate.value = clamp(bedSrc.playbackRate.value, 0.25, 4);
   },
+
   dispose() {
-    if (!ctx) return;
-    try { rumbleSrc?.stop(); } catch { /* ignore */ }
-    try { massOsc?.stop(); } catch { /* ignore */ }
-    try { ctx.close(); } catch { /* ignore */ }
+    if (bedSrc) { try { bedSrc.stop(); } catch { /* already stopped */ } bedSrc = null; bedKey = ''; }
+    if (ctx) { try { ctx.close(); } catch { /* already closed */ } }
     ctx = null;
-    voices = 0;
-    wasMajorCollapse = false;
-    impactStamps = [];
   },
 };
